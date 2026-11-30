@@ -14,6 +14,13 @@ class JavSubbedProvider : MainAPI() {
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.NSFW)
 
+    private val imageHeaders by lazy {
+        mapOf(
+            "Referer" to "$mainUrl/",
+            "User-Agent" to USER_AGENT
+        )
+    }
+
     override val mainPage = mainPageOf(
         "$mainUrl/?filter=latest" to "New Videos",
         "$mainUrl/?filter=most-viewed" to "Most Viewed",
@@ -47,6 +54,16 @@ class JavSubbedProvider : MainAPI() {
         )
     }
 
+    private fun Element?.getImageAttr(): String? {
+        if (this == null) return null
+        val raw = attr("data-src")
+            .ifBlank { attr("data-lazy-src") }
+            .ifBlank { attr("data-original") }
+            .ifBlank { attr("src") }
+            .trim()
+        return fixUrlNull(raw.takeIf { it.isNotBlank() && !it.startsWith("data:") })
+    }
+
     private fun Element.toSearchResult(): SearchResponse? {
         val linkTag = this.selectFirst("a") ?: return null
         val href = fixUrlNull(linkTag.attr("href")) ?: return null
@@ -54,14 +71,11 @@ class JavSubbedProvider : MainAPI() {
             ?: linkTag.attr("title").trim()
         if (title.isBlank()) return null
 
-        val img = this.selectFirst("img")
-        val posterUrl = fixUrlNull(
-            img?.attr("data-src")?.takeIf { it.isNotBlank() }
-                ?: img?.attr("src")
-        )
+        val posterUrl = this.selectFirst("img").getImageAttr()
 
         return newMovieSearchResponse(title, href, TvType.NSFW) {
             this.posterUrl = posterUrl
+            this.posterHeaders = imageHeaders
         }
     }
 
@@ -79,11 +93,13 @@ class JavSubbedProvider : MainAPI() {
             ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
             ?: "Untitled"
 
-        val poster = fixUrlNull(
-            document.selectFirst("meta[property=og:image]")?.attr("content")
-                ?: document.selectFirst(".post-thumbnail img")?.let {
-                    it.attr("data-src").ifBlank { it.attr("src") }
-                }
+        val poster = document.selectFirst(
+            "img.wp-post-image, .inner-thumbnail img, .post-thumbnail img, .responsive-player img"
+        ).getImageAttr() ?: fixUrlNull(
+            document.selectFirst("meta[property=og:image], meta[name=twitter:image]")
+                ?.attr("content")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
         )
 
         val description = document.selectFirst(".video-description .desc-more, .video-description, meta[name=description]")
@@ -97,6 +113,7 @@ class JavSubbedProvider : MainAPI() {
 
         return newMovieLoadResponse(title, url, TvType.NSFW, url) {
             this.posterUrl = poster
+            this.posterHeaders = imageHeaders
             this.plot = description
             this.tags = tags
             this.recommendations = recommendations
@@ -112,7 +129,6 @@ class JavSubbedProvider : MainAPI() {
         val document = app.get(data).document
         val embedUrls = linkedSetOf<String>()
 
-        // 1. Main player ke iframes nikalo (ad overlay wale iframes skip karke)
         document.select(".responsive-player iframe, .myiframe iframe, iframe.responsive-iframe")
             .filterNot { it.closest(".outstream-ad-overlay") != null }
             .forEach { iframe ->
@@ -120,13 +136,11 @@ class JavSubbedProvider : MainAPI() {
                 if (src.isNotBlank()) embedUrls.add(fixUrl(src))
             }
 
-        // 2. Agar #sourcetabs me multiple servers/links diye hon
         document.select("#sourcetabs a").forEach { tab ->
             val href = tab.attr("data-src").ifBlank { tab.attr("href") }
             if (href.isNotBlank() && !href.startsWith("#")) {
                 val fixed = fixUrl(href)
                 if (fixed.startsWith(mainUrl) && fixed != data) {
-                    // Agar tab alag page/query (?v=2) kholta hai toh uska iframe fetch karo
                     runCatching {
                         val tabDoc = app.get(fixed).document
                         tabDoc.select(".responsive-player iframe, .myiframe iframe, iframe.responsive-iframe")
@@ -152,3 +166,4 @@ class JavSubbedProvider : MainAPI() {
         return found
     }
 }
+
