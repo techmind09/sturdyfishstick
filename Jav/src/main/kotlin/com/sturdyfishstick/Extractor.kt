@@ -1,4 +1,4 @@
-package com.javsubbed
+package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
