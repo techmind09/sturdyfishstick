@@ -1,12 +1,16 @@
-version = 9
+version = 5
 
 cloudstream {
-    authors     = listOf("Sturdyfishstick)
+    authors     = listOf("sturdyfishstick")
     language    = "en"
-    description = "The Best Free JAV online, Free Download and Watching jav porn videos. Tons of hot jav censored,Japanese tube,Japanese sex online. Update everyday, javhd.today are waiting for you. Enjoy!"
-    requiresResources = false
-
-    status  = 1
-    tvTypes = listOf("NSFW")
-    iconUrl = "https://javhd.today/logo/javhd1.png"
+    description = "Jav - Watch Porn Movies with original high speed servers"
+    status      = 1
+    tvTypes     = listOf("Movie")
 }
+
+android {
+    defaultConfig {
+        minSdk = 21
+    }
+}
+
