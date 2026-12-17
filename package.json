@@ -1,10 +1,10 @@
 {
-  "name": "fullporn-nuvio-addon",
-  "version": "1.0.0",
-  "description": "FullPorn Catalog & Stream Addon for Nuvio / Stremio",
-  "main": "api/index.js",
+  "name": "nsfw-multi-nuvio-addon",
+  "version": "2.0.0",
+  "description": "Multi-Server Nuvio Addon (FullPorn, BrazzPW, WatchPorn, Taboodaddy, XMoviesForYou)",
+  "main": "server.js",
   "scripts": {
-    "start": "node api/index.js"
+    "start": "node server.js"
   },
   "dependencies": {
     "cheerio": "^1.0.0",
@@ -14,3 +14,4 @@
     "node": ">=18.0.0"
   }
 }
+
