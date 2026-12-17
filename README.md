@@ -1,33 +1,49 @@
-<div align="center">
+# 🎬 Sturdy Fishstick Extensions
 
-# 🇮🇳 Sturdy Fishstick Extensions & Stream Repository 🎬
+A collection of custom CloudStream plugins for multilingual streaming.
 
+## ✨ Features
 
-  [Paste Cloudstream Repository](https://raw.githubusercontent.com/techmind09/sturdyfishstick/refs/heads/builds/repo.json)
+- 🌐 Multiple streaming providers
+- 🗣️ Hindi and English content support
+- 🎥 Movie and series providers
+- ⚡ Easy CloudStream integration
+- 🛠️ Built with Kotlin and Gradle
 
-  
-**The Ultimate Non-SNon-Stoption for Streaming Movies,*Desiecially curated for the Desi audience! 🍿
+## 📲 Installation
 
-</div>
+1. Open CloudStream.
+2. Go to **Settings → Extensions**.
+3. Select **Add Repository**.
+4. Paste the repository URL below.
+5. Install your preferred plugins.
 
----
+### 🔗 Repository URL
 
-## 🌟 Introduction
+```text
+https://raw.githubusercontent.com/techmind09/sturdyfishstick/builds/repo.json
+```
 
-Welcome to the **Sturdyfishstick Extensions Repository**! This repository provides a collection of the best and most reliable extensions for your streaming app, focusing heavily Sensitive Contents language media. 
+## 🛠️ Build from Source
 
-Our flagship provider, **Watch Movies**, is built to give you a seamless streaming experience without the hassle of dead links.
+```bash
+git clone https://github.com/techmind09/sturdyfishstick.git
+cd sturdyfishstick
+./gradlew build
+```
 
----
+## 👨‍💻 Developer
 
-## 🔥 Flagship Provider: Sturdyfishstick
+**Techmind09**
 
-**Sturdy Fishstick** is your all-in-one multilingual provider. 
-- **Author:** Techmind 09
-- **Version:** 1
-- **SizVersin:** 15Kb
-- **Supported Content:** Movies,
-- **Primary Language:** Hindi🇳🇪 Or English🇱🇷
-- **Description:** A Multilingual provider and a non-stop solution for streaming all your favorite content in one place.
+## 💬 Community
 
----
+[Telegram](https://t.me/nuviodhamaka)
+
+## ⚠️ Disclaimer
+
+This repository contains third-party plugins, including adult-content providers. Use responsibly and follow applicable laws.
+
+## ⭐ Support
+
+If you find this project useful, consider giving it a star on GitHub!
