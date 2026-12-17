@@ -269,61 +269,63 @@ const XM_STUDIOS = {
 };
 
 // ============================================================================
-// MANIFEST (22 Catalogs + Multi-Server Search)
+// DYNAMIC FULLPORN CATALOG REGISTRY (Every Feed, Studio, Category & Genre)
+// ============================================================================
+
+const FP_ALL_MAP = {};
+
+function makeFpSlug(prefix, label) {
+  return `${prefix}_${label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")}`;
+}
+
+function buildFpCatalogs() {
+  const list = [];
+
+  const register = (groupMap, prefix, displayPrefix, includeSearch = false) => {
+    for (const [label, path] of Object.entries(groupMap)) {
+      const catId = makeFpSlug(prefix, label);
+      FP_ALL_MAP[catId] = path;
+      const extra = [];
+      if (includeSearch) extra.push({ name: "search", isRequired: false });
+      extra.push({ name: "skip", isRequired: false });
+      list.push({
+        type: "movie",
+        id: catId,
+        name: displayPrefix ? `FullPorn • ${displayPrefix}: ${label}` : `FullPorn • ${label}`,
+        extra
+      });
+    }
+  };
+
+  register(FP_FEEDS, "fp_feed", "", true);
+  register(FP_STUDIOS, "fp_studio", "");
+  register(FP_CATEGORIES, "fp_cat", "Category");
+  register(FP_GENRES, "fp_genre", "Genre");
+
+  return list;
+}
+
+const FP_DIRECT_CATALOGS = buildFpCatalogs();
+
+// ============================================================================
+// MANIFEST (All FullPorn Categories + Multi-Server Search)
 // ============================================================================
 
 const MANIFEST = {
   id: "com.hungrysturdy.nsfwmulti",
-  version: "2.1.0",
+  version: "2.2.0",
   name: "NSFW Multi-Server",
-  description: "FullPorn, BrazzPW, WatchPorn, Taboodaddy & XMoviesForYou with Anti-410 Proxy for Nuvio",
+  description: "FullPorn (All 93 Categories), BrazzPW, WatchPorn, Taboodaddy & XMoviesForYou with Anti-410 Proxy for Nuvio",
   resources: ["catalog", "meta", "stream"],
   types: ["movie"],
   idPrefixes: ["fp:", "bp:", "wp:", "td:", "xm:"],
   behaviorHints: { adult: true },
   catalogs: [
-    // --- FullPorn ---
-    {
-      type: "movie",
-      id: "fp_latest",
-      name: "FullPorn • Latest",
-      extra: [
-        { name: "genre", options: Object.keys(FP_FEEDS), isRequired: false },
-        { name: "search", isRequired: false },
-        { name: "skip", isRequired: false }
-      ]
-    },
-    { type: "movie", id: "fp_trending", name: "FullPorn • Trending", extra: [{ name: "skip", isRequired: false }] },
-    { type: "movie", id: "fp_top", name: "FullPorn • Top Rated", extra: [{ name: "skip", isRequired: false }] },
-    { type: "movie", id: "fp_4k", name: "FullPorn • 4K Ultra HD", extra: [{ name: "skip", isRequired: false }] },
-    { type: "movie", id: "fp_indian", name: "FullPorn • Indian", extra: [{ name: "skip", isRequired: false }] },
-    {
-      type: "movie",
-      id: "fp_studios",
-      name: "FullPorn • Studios",
-      extra: [
-        { name: "genre", options: Object.keys(FP_STUDIOS), isRequired: false },
-        { name: "skip", isRequired: false }
-      ]
-    },
-    {
-      type: "movie",
-      id: "fp_categories",
-      name: "FullPorn • Categories",
-      extra: [
-        { name: "genre", options: Object.keys(FP_CATEGORIES), isRequired: false },
-        { name: "skip", isRequired: false }
-      ]
-    },
-    {
-      type: "movie",
-      id: "fp_genres",
-      name: "FullPorn • Genres",
-      extra: [
-        { name: "genre", options: Object.keys(FP_GENRES), isRequired: false },
-        { name: "skip", isRequired: false }
-      ]
-    },
+    // --- FullPorn (All 93 Direct Catalogs: Feeds, Studios, Categories & Genres) ---
+    ...FP_DIRECT_CATALOGS,
 
     // --- BrazzPW ---
     {
@@ -729,6 +731,8 @@ async function fpCatalog(catId, extra, page) {
   let path = "/latest-updates/";
   if (extra.search) {
     path = `/search/${encodeURIComponent(extra.search.trim().replace(/\s+/g, "-"))}/`;
+  } else if (FP_ALL_MAP[catId]) {
+    path = FP_ALL_MAP[catId];
   } else if (catId === "fp_latest") {
     path = FP_FEEDS[extra.genre] || "/latest-updates/";
   } else if (catId === "fp_trending") {
