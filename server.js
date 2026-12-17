@@ -269,14 +269,14 @@ const XM_STUDIOS = {
 };
 
 // ============================================================================
-// MANIFEST (22 Visible Catalogs + Search Across All 5 Servers)
+// MANIFEST (22 Catalogs + Multi-Server Search)
 // ============================================================================
 
 const MANIFEST = {
   id: "com.hungrysturdy.nsfwmulti",
-  version: "2.0.0",
+  version: "2.1.0",
   name: "NSFW Multi-Server",
-  description: "FullPorn, BrazzPW, WatchPorn, Taboodaddy & XMoviesForYou with Built-in Proxy for Nuvio",
+  description: "FullPorn, BrazzPW, WatchPorn, Taboodaddy & XMoviesForYou with Anti-410 Proxy for Nuvio",
   resources: ["catalog", "meta", "stream"],
   types: ["movie"],
   idPrefixes: ["fp:", "bp:", "wp:", "td:", "xm:"],
@@ -466,11 +466,12 @@ function decodeId(id) {
   return { prefix, url: fixUrl(rel, SITES[prefix]) };
 }
 
-function makeProxyUrl(serverOrigin, { url, referer, cookie, origin }) {
-  const payload = Buffer.from(
-    JSON.stringify({ u: url, r: referer || "", c: cookie || "", o: origin || "" }),
-    "utf8"
-  ).toString("base64url");
+function makeProxyUrl(serverOrigin, { url, referer, cookie, origin, srcId, page, lbl }) {
+  const obj = { u: url, r: referer || "", c: cookie || "", o: origin || "" };
+  if (srcId) obj.s = srcId;
+  if (page) obj.pg = page;
+  if (lbl) obj.l = lbl;
+  const payload = Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
   return `${serverOrigin}/proxy?p=${payload}`;
 }
 
@@ -526,7 +527,7 @@ function qualityScore(label) {
 }
 
 // ============================================================================
-// KTPLAYER DEOBFUSCATOR (Ported from KtPlayerExtractor.kt)
+// KTPLAYER DEOBFUSCATOR
 // ============================================================================
 
 function ktLicenseToken(licenseCode) {
@@ -611,11 +612,13 @@ function extractKtPlayerSlots(html) {
 }
 
 // ============================================================================
-// EXTERNAL HOST EXTRACTORS (XMoviesForYou: Streamtape, Mixdrop, Dood, BigWarp)
+// EXTERNAL HOST EXTRACTORS (XMoviesForYou)
 // ============================================================================
 
 function unpackJs(html) {
-  const m = html.match(/eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/);
+  const m = html.match(
+    /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/
+  );
   if (!m) return null;
   let [, p, a, c, k] = m;
   a = parseInt(a, 10);
@@ -637,8 +640,12 @@ function unpackJs(html) {
 async function extractStreamtape(embedUrl) {
   const { text } = await fetchPage(embedUrl, { referer: SITES.xm, timeout: 10000 });
   const m =
-    text.match(/id=['"](?:no)?robotlink['"][^>]*>([^<]+)<\/div>[\s\S]*?innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*\(['"]([^'"]+)['"]\)\.substring\((\d+)\)(?:\.substring\((\d+)\))?/i) ||
-    text.match(/innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*\(['"]([^'"]+)['"]\)\.substring\((\d+)\)(?:\.substring\((\d+)\))?/i);
+    text.match(
+      /id=['"](?:no)?robotlink['"][^>]*>([^<]+)<\/div>[\s\S]*?innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*\(['"]([^'"]+)['"]\)\.substring\((\d+)\)(?:\.substring\((\d+)\))?/i
+    ) ||
+    text.match(
+      /innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*\(['"]([^'"]+)['"]\)\.substring\((\d+)\)(?:\.substring\((\d+)\))?/i
+    );
 
   if (!m) return null;
   let part1, part2, sub1, sub2;
@@ -649,8 +656,7 @@ async function extractStreamtape(embedUrl) {
   }
   let tail = part2.substring(parseInt(sub1, 10));
   if (sub2) tail = tail.substring(parseInt(sub2, 10));
-  const full = `https:${part1}${tail}&stream=1`;
-  return { name: "Streamtape", url: full, referer: embedUrl };
+  return { name: "Streamtape", url: `https:${part1}${tail}&stream=1`, referer: embedUrl };
 }
 
 async function extractMixdrop(embedUrl) {
@@ -692,6 +698,32 @@ async function extractBigWarp(embedUrl) {
 // ============================================================================
 // PROVIDER 1: FULLPORN
 // ============================================================================
+
+async function extractFpRaw(pageUrl) {
+  const { text, cookies } = await fetchPage(pageUrl, { referer: `${SITES.fp}/` });
+  const $ = cheerio.load(text);
+  const found = [];
+
+  $('video[id^="video-"] source').each((_, el) => {
+    const src = fixUrl($(el).attr("src"), SITES.fp);
+    const label = ($(el).attr("label") || "HD").trim();
+    if (!src || /^auto/i.test(label)) return;
+    found.push({ url: src, label });
+  });
+
+  if (found.length === 0) {
+    extractKtPlayerSlots(text).forEach((s) => found.push({ url: s.url, label: s.label }));
+  }
+
+  if (found.length === 0) {
+    const dl = ($("a.info-buttons__download").first().attr("href") || "").split("?download=true")[0].trim();
+    const fixed = fixUrl(dl, SITES.fp);
+    if (fixed) found.push({ url: fixed, label: "720p" });
+  }
+
+  found.sort((a, b) => qualityScore(b.label) - qualityScore(a.label));
+  return { found, cookies };
+}
 
 async function fpCatalog(catId, extra, page) {
   let path = "/latest-updates/";
@@ -780,39 +812,19 @@ async function fpMeta(id, pageUrl) {
 }
 
 async function fpStreams(pageUrl, serverOrigin) {
-  const { text, cookies } = await fetchPage(pageUrl, { referer: `${SITES.fp}/` });
-  const $ = cheerio.load(text);
-  const found = [];
-
-  $('video[id^="video-"] source').each((_, el) => {
-    const src = fixUrl($(el).attr("src"), SITES.fp);
-    const label = ($(el).attr("label") || "HD").trim();
-    if (!src || /^auto/i.test(label)) return;
-    found.push({ url: src, label });
-  });
-
-  if (found.length === 0) {
-    extractKtPlayerSlots(text).forEach((s) => found.push({ url: s.url, label: s.label }));
-  }
-
-  if (found.length === 0) {
-    const dl = ($("a.info-buttons__download").first().attr("href") || "").split("?download=true")[0].trim();
-    const fixed = fixUrl(dl, SITES.fp);
-    if (fixed) found.push({ url: fixed, label: "720p" });
-  }
-
-  found.sort((a, b) => qualityScore(b.label) - qualityScore(a.label));
-
-  const streams = [];
-  for (const item of found) {
-    // Proxy stream FIRST (Fixes HTTP 410 Gone IP/Cookie mismatch)
-    streams.push({
-      name: `FullPorn\n${item.label} ⚡`,
-      title: `Proxy Stream (${item.label}) • Anti-410`,
-      url: makeProxyUrl(serverOrigin, { url: item.url, referer: pageUrl, cookie: cookies })
-    });
-  }
-  return streams;
+  const { found, cookies } = await extractFpRaw(pageUrl);
+  return found.map((item) => ({
+    name: `FullPorn\n${item.label} ⚡`,
+    title: `Proxy Stream (${item.label}) • Anti-410`,
+    url: makeProxyUrl(serverOrigin, {
+      url: item.url,
+      referer: pageUrl,
+      cookie: cookies,
+      srcId: "fp",
+      page: pageUrl,
+      lbl: item.label
+    })
+  }));
 }
 
 // ============================================================================
@@ -930,8 +942,30 @@ async function bpStreams(pageUrl, serverOrigin) {
 }
 
 // ============================================================================
-// PROVIDER 3: WATCHPORN (KtPlayer Deobfuscator + Proxy)
+// PROVIDER 3: WATCHPORN (KtPlayer Deobfuscator + Anti-410 Proxy)
 // ============================================================================
+
+async function extractWpRaw(pageUrl) {
+  const { text, cookies } = await fetchPage(pageUrl, { referer: `${SITES.wp}/` });
+  const slots = extractKtPlayerSlots(text).sort((a, b) => qualityScore(b.label) - qualityScore(a.label));
+
+  const subtitles = [];
+  const subRe = /file:\s*"([^"]+\.(?:vtt|srt))"/g;
+  let sm;
+  while ((sm = subRe.exec(text)) !== null) {
+    const subUrl = fixUrl(sm[1], SITES.wp);
+    if (subUrl) subtitles.push({ id: `wp_sub_${subtitles.length}`, url: subUrl, lang: "eng" });
+  }
+
+  const seen = new Set();
+  const uniqueSlots = slots.filter((s) => {
+    if (seen.has(s.url)) return false;
+    seen.add(s.url);
+    return true;
+  });
+
+  return { slots: uniqueSlots, cookies, subtitles };
+}
 
 async function wpCatalog(catId, extra, page) {
   let url;
@@ -992,30 +1026,20 @@ async function wpMeta(id, pageUrl) {
 }
 
 async function wpStreams(pageUrl, serverOrigin) {
-  const { text, cookies } = await fetchPage(pageUrl, { referer: `${SITES.wp}/` });
-  const slots = extractKtPlayerSlots(text).sort((a, b) => qualityScore(b.label) - qualityScore(a.label));
-
-  const subtitles = [];
-  const subRe = /file:\s*"([^"]+\.(?:vtt|srt))"/g;
-  let sm;
-  while ((sm = subRe.exec(text)) !== null) {
-    const subUrl = fixUrl(sm[1], SITES.wp);
-    if (subUrl) subtitles.push({ id: `wp_sub_${subtitles.length}`, url: subUrl, lang: "eng" });
-  }
-
-  const seen = new Set();
-  const streams = [];
-  for (const slot of slots) {
-    if (seen.has(slot.url)) continue;
-    seen.add(slot.url);
-    streams.push({
-      name: `WatchPorn\n${slot.label} ⚡`,
-      title: `WatchPorn Proxy (${slot.label})`,
-      url: makeProxyUrl(serverOrigin, { url: slot.url, referer: pageUrl, cookie: cookies }),
-      subtitles: subtitles.length ? subtitles : undefined
-    });
-  }
-  return streams;
+  const { slots, cookies, subtitles } = await extractWpRaw(pageUrl);
+  return slots.map((slot) => ({
+    name: `WatchPorn\n${slot.label} ⚡`,
+    title: `WatchPorn Proxy (${slot.label}) • Anti-410`,
+    url: makeProxyUrl(serverOrigin, {
+      url: slot.url,
+      referer: pageUrl,
+      cookie: cookies,
+      srcId: "wp",
+      page: pageUrl,
+      lbl: slot.label
+    }),
+    subtitles: subtitles.length ? subtitles : undefined
+  }));
 }
 
 // ============================================================================
@@ -1262,41 +1286,78 @@ async function xmStreams(pageUrl, serverOrigin) {
 }
 
 // ============================================================================
-// BUILT-IN VIDEO & HLS PROXY (Fixes HTTP 410 Gone, IP Locks & Referer Blocks)
+// BUILT-IN VIDEO & HLS PROXY (GET + HEAD + Auto-Refresh on 410 / 403)
 // ============================================================================
 
-app.get("/proxy", async (req, res) => {
+async function refreshExpiredTarget(srcId, pageUrl, preferredLabel) {
+  try {
+    if (srcId === "fp") {
+      const { found, cookies } = await extractFpRaw(pageUrl);
+      const match = found.find((f) => f.label === preferredLabel) || found[0];
+      if (match) return { url: match.url, cookie: cookies };
+    } else if (srcId === "wp") {
+      const { slots, cookies } = await extractWpRaw(pageUrl);
+      const match = slots.find((s) => s.label === preferredLabel) || slots[0];
+      if (match) return { url: match.url, cookie: cookies };
+    }
+  } catch (e) {
+    console.error(`[Auto-Refresh Error ${srcId}]`, e.message);
+  }
+  return null;
+}
+
+async function handleProxy(req, res) {
   const controller = new AbortController();
   req.on("close", () => controller.abort());
 
   try {
     if (!req.query.p) return res.status(400).send("Missing payload");
-    const { u: targetUrl, r: referer, c: cookie, o: origin } = JSON.parse(
-      Buffer.from(String(req.query.p), "base64url").toString("utf8")
-    );
+    const payload = JSON.parse(Buffer.from(String(req.query.p), "base64url").toString("utf8"));
+    let targetUrl = payload.u;
+    let cookie = payload.c || "";
+    const referer = payload.r || "";
+    const origin = payload.o || "";
+
     if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return res.status(400).send("Invalid URL");
 
-    const headers = {
-      "User-Agent": UA,
-      Accept: "*/*"
+    const buildHeaders = (ck) => {
+      const h = { "User-Agent": UA, Accept: "*/*" };
+      if (referer) h["Referer"] = referer;
+      if (origin) h["Origin"] = origin;
+      if (ck) h["Cookie"] = ck;
+      if (req.headers.range) h["Range"] = req.headers.range;
+      return h;
     };
-    if (referer) headers["Referer"] = referer;
-    if (origin) headers["Origin"] = origin;
-    if (cookie) headers["Cookie"] = cookie;
-    if (req.headers.range) headers["Range"] = req.headers.range;
 
-    const upstream = await fetch(targetUrl, {
-      headers,
+    const method = req.method === "HEAD" ? "HEAD" : "GET";
+    let upstream = await fetch(targetUrl, {
+      method,
+      headers: buildHeaders(cookie),
       redirect: "follow",
       signal: controller.signal
     });
+
+    if ((upstream.status === 410 || upstream.status === 403) && payload.s && payload.pg) {
+      upstream.body?.cancel?.().catch(() => {});
+      const fresh = await refreshExpiredTarget(payload.s, payload.pg, payload.l);
+      if (fresh && fresh.url) {
+        targetUrl = fresh.url;
+        cookie = fresh.cookie || cookie;
+        upstream = await fetch(targetUrl, {
+          method,
+          headers: buildHeaders(cookie),
+          redirect: "follow",
+          signal: controller.signal
+        });
+      }
+    }
 
     const contentType = upstream.headers.get("content-type") || "";
     const finalUrl = upstream.url || targetUrl;
     const isHls =
       /mpegurl/i.test(contentType) || /\.m3u8(\?|$)/i.test(finalUrl) || /\.m3u8(\?|$)/i.test(targetUrl);
 
-    if (isHls && upstream.ok) {
+    if (isHls && upstream.ok && method !== "HEAD") {
       const playlist = await upstream.text();
       const serverOrigin = getServerOrigin(req);
       const wrap = (raw) => {
@@ -1340,7 +1401,7 @@ app.get("/proxy", async (req, res) => {
     }
     res.setHeader("Cache-Control", "no-store");
 
-    if (!upstream.body) return res.end();
+    if (method === "HEAD" || !upstream.body) return res.end();
     const nodeStream = Readable.fromWeb(upstream.body);
     nodeStream.on("error", () => {
       if (!res.headersSent) res.status(502);
@@ -1352,7 +1413,10 @@ app.get("/proxy", async (req, res) => {
     console.error("[Proxy Error]", err.message);
     if (!res.headersSent) res.status(502).send("Proxy stream failed");
   }
-});
+}
+
+app.get("/proxy", handleProxy);
+app.head("/proxy", handleProxy);
 
 // ============================================================================
 // STREMIO / NUVIO ROUTES
@@ -1361,6 +1425,7 @@ app.get("/proxy", async (req, res) => {
 app.get("/", (req, res) => {
   res.json({
     status: "ok",
+    version: MANIFEST.version,
     servers: ["FullPorn", "BrazzPW", "WatchPorn", "Taboodaddy", "XMoviesForYou"],
     catalogs: MANIFEST.catalogs.length,
     manifest: `${getServerOrigin(req)}/manifest.json`
@@ -1430,7 +1495,6 @@ app.get("/stream/:type/:id.json", async (req, res) => {
     else if (decoded.prefix === "td") streams = await tdStreams(decoded.url, serverOrigin);
     else if (decoded.prefix === "xm") streams = await xmStreams(decoded.url, serverOrigin);
 
-    // Never cache stream tokens so links never expire (fixes 410 Gone)
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.json({ streams });
   } catch (err) {
@@ -1439,7 +1503,11 @@ app.get("/stream/:type/:id.json", async (req, res) => {
   }
 });
 
-const PORT = process.env.PORT || 7000;
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`NSFW Multi-Server Nuvio Addon live at http://localhost:${PORT}/manifest.json`);
-});
+if (!process.env.VERCEL) {
+  const PORT = process.env.PORT || 7000;
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`NSFW Multi-Server Nuvio Addon live at http://localhost:${PORT}/manifest.json`);
+  });
+}
+
+module.exports = app;
