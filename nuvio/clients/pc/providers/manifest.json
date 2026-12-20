@@ -1,0 +1,87 @@
+{
+  "name": "SturdyFishstick Providers",
+  "version": "2.3.0",
+  "description": "18+ sources for SturdyFishstick catalog IDs",
+  "scrapers": [
+    {
+      "id": "sturdyfishstick_fp",
+      "name": "FullPorn",
+      "description": "FullPorn via SturdyFishstick",
+      "version": "2.3.0",
+      "author": "techmind09",
+      "supportedTypes": [
+        "movie"
+      ],
+      "filename": "providers/fp.js",
+      "enabled": true,
+      "formats": [
+        "mp4",
+        "m3u8"
+      ]
+    },
+    {
+      "id": "sturdyfishstick_bp",
+      "name": "BrazzPW",
+      "description": "BrazzPW via SturdyFishstick",
+      "version": "2.3.0",
+      "author": "techmind09",
+      "supportedTypes": [
+        "movie"
+      ],
+      "filename": "providers/bp.js",
+      "enabled": true,
+      "formats": [
+        "mp4",
+        "m3u8"
+      ]
+    },
+    {
+      "id": "sturdyfishstick_wp",
+      "name": "WatchPorn",
+      "description": "WatchPorn via SturdyFishstick",
+      "version": "2.3.0",
+      "author": "techmind09",
+      "supportedTypes": [
+        "movie"
+      ],
+      "filename": "providers/wp.js",
+      "enabled": true,
+      "formats": [
+        "mp4",
+        "m3u8"
+      ]
+    },
+    {
+      "id": "sturdyfishstick_td",
+      "name": "Taboodaddy",
+      "description": "Taboodaddy via SturdyFishstick",
+      "version": "2.3.0",
+      "author": "techmind09",
+      "supportedTypes": [
+        "movie"
+      ],
+      "filename": "providers/td.js",
+      "enabled": true,
+      "formats": [
+        "mp4",
+        "m3u8"
+      ]
+    },
+    {
+      "id": "sturdyfishstick_xm",
+      "name": "XMoviesForYou",
+      "description": "XMoviesForYou via SturdyFishstick",
+      "version": "2.3.0",
+      "author": "techmind09",
+      "supportedTypes": [
+        "movie"
+      ],
+      "filename": "providers/xm.js",
+      "enabled": true,
+      "formats": [
+        "mp4",
+        "m3u8"
+      ]
+    }
+  ]
+}

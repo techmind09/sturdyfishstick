@@ -1,6 +1,8 @@
 const express = require("express");
 const cheerio = require("cheerio");
 const { Readable } = require("stream");
+const { createStreamCache } = require("./stream-cache");
+const cachedStreams = createStreamCache();
 
 const app = express();
 app.set("trust proxy", true);
@@ -316,7 +318,7 @@ const FP_DIRECT_CATALOGS = buildFpCatalogs();
 
 const MANIFEST = {
   id: "com.hungrysturdy.nsfwmulti",
-  version: "2.2.0",
+  version: "2.3.0",
   name: "NSFW Multi-Server",
   description: "FullPorn (All 93 Categories), BrazzPW, WatchPorn, Taboodaddy & XMoviesForYou with Anti-410 Proxy for Nuvio",
   resources: ["catalog", "meta", "stream"],
@@ -459,13 +461,20 @@ function encodeId(prefix, fullUrl) {
 }
 
 function decodeId(id) {
+  if (typeof id !== "string" || id.length > 4096) return null;
   const idx = id.indexOf(":");
   if (idx === -1) return null;
   const prefix = id.slice(0, idx);
   const raw = id.slice(idx + 1);
   if (!SITES[prefix]) return null;
   const rel = Buffer.from(raw, "base64url").toString("utf8");
-  return { prefix, url: fixUrl(rel, SITES[prefix]) };
+  try {
+    const url = new URL(fixUrl(rel, SITES[prefix]));
+    const allowed = new URL(SITES[prefix]);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        url.hostname.replace(/^www\./, "") !== allowed.hostname.replace(/^www\./, "")) return null;
+    return { prefix, url: url.href };
+  } catch { return null; }
 }
 
 function makeProxyUrl(serverOrigin, { url, referer, cookie, origin, srcId, page, lbl }) {
@@ -1312,7 +1321,7 @@ async function refreshExpiredTarget(srcId, pageUrl, preferredLabel) {
 
 async function handleProxy(req, res) {
   const controller = new AbortController();
-  req.on("close", () => controller.abort());
+  res.on("close", () => controller.abort());
 
   try {
     if (!req.query.p) return res.status(400).send("Missing payload");
@@ -1492,12 +1501,9 @@ app.get("/stream/:type/:id.json", async (req, res) => {
     if (!decoded) return res.json({ streams: [] });
 
     const serverOrigin = getServerOrigin(req);
-    let streams = [];
-    if (decoded.prefix === "fp") streams = await fpStreams(decoded.url, serverOrigin);
-    else if (decoded.prefix === "bp") streams = await bpStreams(decoded.url, serverOrigin);
-    else if (decoded.prefix === "wp") streams = await wpStreams(decoded.url, serverOrigin);
-    else if (decoded.prefix === "td") streams = await tdStreams(decoded.url, serverOrigin);
-    else if (decoded.prefix === "xm") streams = await xmStreams(decoded.url, serverOrigin);
+    const loaders = { fp: fpStreams, bp: bpStreams, wp: wpStreams, td: tdStreams, xm: xmStreams };
+    const streams = await cachedStreams(JSON.stringify([decoded.prefix, decoded.url, serverOrigin]),
+      () => loaders[decoded.prefix](decoded.url, serverOrigin));
 
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.json({ streams });
@@ -1507,7 +1513,7 @@ app.get("/stream/:type/:id.json", async (req, res) => {
   }
 });
 
-if (!process.env.VERCEL) {
+if (require.main === module && !process.env.VERCEL) {
   const PORT = process.env.PORT || 7000;
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`NSFW Multi-Server Nuvio Addon live at http://localhost:${PORT}/manifest.json`);
