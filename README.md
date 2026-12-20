@@ -24,9 +24,9 @@ A collection of custom CloudStream plugins for multilingual streaming.
 https://raw.githubusercontent.com/techmind09/sturdyfishstick/builds/repo.json
 ```
 
-## 🌐 Render manifest
+## 🌐 Nuvio manifest
 
-Live Render manifest URL:
+Live Nuvio manifest URL:
 
 ```text
 https://sturdyfishstick.onrender.com/manifest.json
