@@ -24,6 +24,16 @@ A collection of custom CloudStream plugins for multilingual streaming.
 https://raw.githubusercontent.com/techmind09/sturdyfishstick/builds/repo.json
 ```
 
+## 🌐 Render manifest
+
+Live Render manifest URL:
+
+```text
+https://sturdyfishstick.onrender.com/manifest.json
+```
+
+Render may take a few seconds to wake after inactivity.
+
 ## 🛠️ Build from Source
 
 ```bash
