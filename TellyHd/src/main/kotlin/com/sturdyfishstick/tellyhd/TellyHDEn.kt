@@ -18,7 +18,7 @@ import java.net.URLEncoder
 
 class TellyHDEn : MainAPI() {
 
-    override var mainUrl = "https://tellyhd.eu"
+    override var mainUrl = "https://tellyhd.cz"
     override var name = "TellyHD Other"
     override val hasMainPage = true
     override var lang = "hi"
