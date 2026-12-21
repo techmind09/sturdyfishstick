@@ -19,7 +19,7 @@ import java.util.Calendar
 
 class TellyHD : MainAPI() {
 
-    override var mainUrl = "https://tellyhd.eu"
+    override var mainUrl = "https://tellyhd.cz"
     override var name = "TellyHD Indian"
     override val hasMainPage = true
     override var lang = "hi"
