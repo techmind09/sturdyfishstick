@@ -8,5 +8,6 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class BluMoviesPlugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(BluMoviesProvider())
+        registerMainAPI(FullXCinemaProvider())
     }
 }
