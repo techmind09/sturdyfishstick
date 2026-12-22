@@ -1,4 +1,4 @@
-package com.sturdyfishstick.brazzpw
+package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
