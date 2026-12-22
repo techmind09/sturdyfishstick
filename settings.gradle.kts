@@ -19,6 +19,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "sturdyfishstick"
 
+include(":International")
 include(":xVideos")
 include(":Aagmaal")
 include(":XHamster")
