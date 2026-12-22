@@ -5,7 +5,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 import android.content.Context
 
 @CloudstreamPlugin
-class WatchPornPlugin : Plugin() {
+class Plugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(WatchPorn())
         registerMainAPI(PornHD3xProvider())
