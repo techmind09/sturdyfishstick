@@ -1,6 +1,7 @@
 package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Element
 
@@ -12,12 +13,16 @@ class PornHD3xProvider : MainAPI() {
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.NSFW)
 
+    private val defaultHeaders = mapOf(
+        "Referer" to "$mainUrl/"
+    )
+
     override val mainPage = mainPageOf(
         // Main
         "premium-porn-hd" to "Latest Videos",
         "porn-hd-free-full-1080-720" to "Movies (1080p/720p)",
 
-        // Studios / Networks
+        // Studios / Networks (17)
         "studio/brazzers" to "Studio: Brazzers",
         "studio/realitykings" to "Studio: RealityKings",
         "studio/naughtyamerica" to "Studio: NaughtyAmerica",
@@ -36,7 +41,7 @@ class PornHD3xProvider : MainAPI() {
         "studio/perversefamily" to "Studio: PerverseFamily",
         "studio/horrorporn" to "Studio: HorrorPorn",
 
-        // Categories
+        // Categories (149)
         "category/don-t-break-me" to "Don't Break Me",
         "category/pervs-on-patrol" to "Pervs On Patrol",
         "category/dirty-masseur" to "Dirty Masseur",
@@ -195,7 +200,7 @@ class PornHD3xProvider : MainAPI() {
             if (page == 1) "$mainUrl/${request.data}" else "$mainUrl/${request.data}/page-$page"
         }
 
-        val document = app.get(url).document
+        val document = app.get(url, headers = defaultHeaders).document
         val home = document.select("div.movies-list div.ml-item").mapNotNull {
             it.toSearchResult()
         }
@@ -220,36 +225,43 @@ class PornHD3xProvider : MainAPI() {
 
         if (title.isBlank()) return null
 
-        val img = this.selectFirst("img.mli-thumb")
-        val rawPoster = img?.attr("data-original")?.ifBlank { img.attr("src") }
-        val posterUrl = if (rawPoster?.startsWith("data:") == true) null else fixUrlNull(rawPoster)
+        val img = this.selectFirst("img.mli-thumb, img.lazy")
+        val rawPoster = img?.attr("data-original")
+            ?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
+            ?: img?.attr("src")
+                ?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
+        val posterUrl = fixUrlNull(rawPoster)
 
         val qualityText = this.selectFirst("span.mli-quality")?.text()?.trim()
 
         return newMovieSearchResponse(title, href, TvType.NSFW) {
             this.posterUrl = posterUrl
+            this.posterHeaders = defaultHeaders
             this.quality = getQualityFromString(qualityText)
         }
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         val formattedQuery = query.trim().replace(" ", "-")
-        val document = app.get("$mainUrl/search/$formattedQuery").document
+        val document = app.get("$mainUrl/search/$formattedQuery", headers = defaultHeaders).document
         return document.select("div.movies-list div.ml-item").mapNotNull {
             it.toSearchResult()
         }
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val document = app.get(url).document
+        val document = app.get(url, headers = defaultHeaders).document
 
         val title = document.selectFirst("div.mvic-desc h3, h1")?.text()?.trim()
             ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
             ?: return null
 
-        val rawPoster = document.selectFirst("meta[property=og:image]")?.attr("content")
-            ?: document.selectFirst("div.mvic-thumb img, img.mli-thumb")?.let {
-                it.attr("data-original").ifBlank { it.attr("src") }
+        val rawPoster = document.selectFirst("meta[property=og:image]")
+            ?.attr("content")
+            ?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
+            ?: document.selectFirst("div.mvic-thumb img, img.mli-thumb")?.let { img ->
+                img.attr("data-original").takeIf { it.isNotBlank() && !it.startsWith("data:") }
+                    ?: img.attr("src").takeIf { it.isNotBlank() && !it.startsWith("data:") }
             }
         val poster = fixUrlNull(rawPoster)
 
@@ -263,9 +275,11 @@ class PornHD3xProvider : MainAPI() {
 
         val recommendations = document.select("div.mlw-related div.ml-item, div.movies-list div.ml-item")
             .mapNotNull { it.toSearchResult() }
+            .filter { it.url != url }
 
         return newMovieLoadResponse(title, url, TvType.NSFW, url) {
             this.posterUrl = poster
+            this.posterHeaders = defaultHeaders
             this.plot = description
             this.tags = tags
             this.recommendations = recommendations
@@ -278,43 +292,156 @@ class PornHD3xProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val document = app.get(data).document
-        val links = mutableSetOf<String>()
+        val document = app.get(data, headers = defaultHeaders).document
+        val foundLinks = mutableSetOf<String>()
+        val streamHeaders = mapOf(
+            "Referer" to "$mainUrl/",
+            "Origin" to mainUrl
+        )
 
+        val ignoreKeywords = listOf("vidthumb", "preview", "trafficdeposit", "tsyndicate", "/ads")
+        fun String.isValidMediaLink(): Boolean {
+            val lower = this.lowercase()
+            return ignoreKeywords.none { lower.contains(it) }
+        }
+
+        // 1. Direct HTML5 video tags (blob: URLs skip karein)
+        document.select("video source[src], video[src]").forEach { video ->
+            val src = video.attr("src")
+            if (src.isNotBlank() && !src.startsWith("blob:") && src.isValidMediaLink()) {
+                foundLinks.add(fixUrl(src))
+            }
+        }
+
+        // 2. Scripts scan (JWPlayer setup / packed JS)
+        val m3u8Regex = Regex("""(https?:)?//[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*""", RegexOption.IGNORE_CASE)
+        val mp4Regex = Regex("""(https?:)?//[^\s"'<>\\]+\.mp4[^\s"'<>\\]*""", RegexOption.IGNORE_CASE)
+        val fileRegex = Regex("""(?:file|src|url)\s*[:=]\s*["']((?:https?:)?//[^"']+)["']""", RegexOption.IGNORE_CASE)
+
+        document.select("script").forEach { script ->
+            var scriptData = script.data()
+            if (scriptData.isBlank()) return@forEach
+
+            if (scriptData.contains("eval(function(p,a,c,k,e,d)")) {
+                scriptData = getAndUnpack(scriptData)
+            }
+
+            m3u8Regex.findAll(scriptData).forEach { match ->
+                val url = match.value.replace("\\/", "/")
+                if (url.isValidMediaLink()) foundLinks.add(fixUrl(url))
+            }
+
+            mp4Regex.findAll(scriptData).forEach { match ->
+                val url = match.value.replace("\\/", "/")
+                if (url.isValidMediaLink()) foundLinks.add(fixUrl(url))
+            }
+
+            fileRegex.findAll(scriptData).forEach { match ->
+                val rawUrl = match.groupValues[1].replace("\\/", "/")
+                val lower = rawUrl.lowercase()
+                if ((lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains("embed")) && rawUrl.isValidMediaLink()) {
+                    foundLinks.add(fixUrl(rawUrl))
+                }
+            }
+        }
+
+        // 3. Iframes & server buttons (LuluStream, DoodStream, etc.)
         document.select("iframe").forEach { iframe ->
             val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }
-            if (src.isNotBlank() && !src.contains("tsyndicate") && !src.contains("ads")) {
-                links.add(fixUrl(src))
+            if (src.isNotBlank() && src.isValidMediaLink()) {
+                foundLinks.add(fixUrl(src))
             }
         }
 
-        document.select("div.les-content a, a.btn-eps, a[data-embed], a[data-video]").forEach { el ->
+        document.select("div.les-content a, a.btn-eps, a[data-embed], a[data-video], a[data-src]").forEach { el ->
             val embed = el.attr("data-embed")
                 .ifBlank { el.attr("data-video") }
+                .ifBlank { el.attr("data-src") }
                 .ifBlank { el.attr("href") }
-            if (embed.startsWith("http") || embed.startsWith("//")) {
-                links.add(fixUrl(embed))
+            if ((embed.startsWith("http") || embed.startsWith("//")) && embed.isValidMediaLink()) {
+                foundLinks.add(fixUrl(embed))
             }
         }
 
-        document.select("video source[src], video[src]").forEach { video ->
-            val src = fixUrlNull(video.attr("src")) ?: return@forEach
+        // Emit collected links
+        var hasLinks = false
+        foundLinks.forEach { link ->
+            when {
+                link.contains(".m3u8", ignoreCase = true) -> {
+                    M3u8Helper.generateM3u8(
+                        source = this.name,
+                        streamUrl = link,
+                        referer = "$mainUrl/",
+                        headers = streamHeaders
+                    ).forEach(callback)
+                    hasLinks = true
+                }
+                link.contains(".mp4", ignoreCase = true) -> {
+                    callback.invoke(
+                        newExtractorLink(
+                            source = this.name,
+                            name = this.name,
+                            url = link,
+                            type = ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = "$mainUrl/"
+                            this.headers = streamHeaders
+                        }
+                    )
+                    hasLinks = true
+                }
+                else -> {
+                    if (loadExtractor(link, "$mainUrl/", subtitleCallback, callback)) {
+                        hasLinks = true
+                    }
+                }
+            }
+        }
+
+        if (hasLinks) return true
+
+        // 4. Fallback: WebViewResolver for dynamic JS / blob: JWPlayer streams
+        val resolver = WebViewResolver(
+            interceptUrl = Regex(
+                """^https?://(?!.*(?:vidthumb|preview|trafficdeposit|tsyndicate)).*\.(m3u8|mp4)(\?.*)?$""",
+                RegexOption.IGNORE_CASE
+            ),
+            script = """
+                setTimeout(function() {
+                    var btn = document.getElementById('close-and-play');
+                    if (btn) btn.click();
+                }, 1500);
+            """.trimIndent(),
+            timeout = 15_000L
+        )
+
+        val resolvedUrl = app.get(data, headers = defaultHeaders, interceptor = resolver).url
+        if (resolvedUrl.contains(".m3u8", ignoreCase = true)) {
+            M3u8Helper.generateM3u8(
+                source = this.name,
+                streamUrl = resolvedUrl,
+                referer = "$mainUrl/",
+                headers = streamHeaders
+            ).forEach(callback)
+            return true
+        }
+
+        if (resolvedUrl.contains(".mp4", ignoreCase = true) && resolvedUrl.isValidMediaLink()) {
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
                     name = this.name,
-                    url = src,
-                    type = INFER_TYPE
+                    url = resolvedUrl,
+                    type = ExtractorLinkType.VIDEO
                 ) {
                     this.referer = "$mainUrl/"
+                    this.headers = streamHeaders
                 }
             )
+            return true
         }
 
-        links.forEach { embedUrl ->
-            loadExtractor(embedUrl, "$mainUrl/", subtitleCallback, callback)
-        }
-
-        return true
+        return false
     }
 }
+
