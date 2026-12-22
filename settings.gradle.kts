@@ -19,20 +19,13 @@ dependencyResolutionManagement {
 
 rootProject.name = "sturdyfishstick"
 
-include(":Watchporn")
-include(":BrazzPw")
 include(":xVideos")
-include(":XmoviesForYou")
 include(":Aagmaal")
-include(":FreePornVideos")
 include(":XHamster")
-include(":XXXTime")
 include(":FsiBlog")
 include(":HiWebXSeries")
 include(":EpornerIndian")
-include(":WatchoMovies")
 include(":TellyHd")
-include(":Tbdaddy")
 include(":Pvzija") 
 include(":DesiBlog")
 include(":Prmovies")
