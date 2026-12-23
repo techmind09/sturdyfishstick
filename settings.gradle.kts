@@ -19,7 +19,8 @@ dependencyResolutionManagement {
 
 rootProject.name = "sturdyfishstick"
 
-include(":International")
+include(":PornHD3x")
+include(":ThePornBang")
 include(":xVideos")
 include(":Aagmaal")
 include(":XHamster")
