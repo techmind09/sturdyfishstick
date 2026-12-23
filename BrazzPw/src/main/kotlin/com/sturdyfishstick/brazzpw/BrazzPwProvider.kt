@@ -6,7 +6,7 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import java.net.URLEncoder
 
-class BrazzPW : MainAPI() {
+class BrazzPwProvider : MainAPI() {
     override var mainUrl             = "https://brazzpw.xyz"
     override var name                = "BrazzPW"
     override val hasMainPage         = true
