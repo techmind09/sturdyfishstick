@@ -227,11 +227,23 @@ class PornHD3xProvider : MainAPI() {
 
     private fun resolveQuality(labelHint: String?): Int {
         if (labelHint.isNullOrBlank()) return Qualities.P720.value
-        val parsed = getQualityFromString(labelHint)
-        if (parsed != Qualities.Unknown.value) return parsed
-        return Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE)
-            .find(labelHint)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            ?: Qualities.P720.value
+        val lower = labelHint.lowercase()
+
+        Regex("""\b(\d{3,4})p\b""")
+            .find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.takeIf { it in 144..4320 }
+            ?.let { return it }
+
+        return when {
+            lower.contains("2160") || lower.contains("4k") || lower.contains("uhd") -> Qualities.P2160.value
+            lower.contains("1440") || lower.contains("2k") || lower.contains("qhd") -> Qualities.P1440.value
+            lower.contains("1080") || lower.contains("fhd") || lower.contains("full hd") -> Qualities.P1080.value
+            lower.contains("720") || lower.contains("hd") -> Qualities.P720.value
+            lower.contains("480") || lower.contains("sd") -> Qualities.P480.value
+            lower.contains("360") -> Qualities.P360.value
+            lower.contains("240") -> Qualities.P240.value
+            else -> Qualities.P720.value
+        }
     }
 
     private data class PlaylistSourceEntry(
