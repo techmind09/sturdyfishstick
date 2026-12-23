@@ -7,6 +7,6 @@ import android.content.Context
 @CloudstreamPlugin
 class Plugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(FullPorn())
+        registerMainAPI(FullPornProvider())
     }
 }
