@@ -10,6 +10,7 @@ class Plugin : Plugin() {
         registerMainAPI(WatchPorn())
         registerMainAPI(TaboodaddyProvider())
         registerMainAPI(BrazzPW())
+        registerMainAPI(PornHD3xProvider())
         registerMainAPI(FullVideosProvider())
     }
 }
