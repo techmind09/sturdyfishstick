@@ -500,12 +500,17 @@ class PornHD3xProvider : MainAPI() {
 
     private fun buildDirectDataUri(hlsUrl: String, headers: Map<String, String>): String? {
         return runCatching {
-            val payload = """{"url":"$hlsUrl","headers":${
-                headers.entries.joinToString(prefix = "{", postfix = "}") { (k, v) ->
-                    ""${k.replace(""", "\"")}":"${v.replace(""", "\"")}""
-                }
-            }}"""
-            "data:application/json;base64," + Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            val encodedHeaders = headers.entries.joinToString(prefix = "{", postfix = "}") { (k, v) ->
+                val ek = k.replace("\\", "\\\\").replace("\"", "\\\"")
+                val ev = v.replace("\\", "\\\\").replace("\"", "\\\"")
+                "\"$ek\":\"$ev\""
+            }
+            val eUrl = hlsUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+            val payload = "{\"url\":\"$eUrl\",\"headers\":$encodedHeaders}"
+            "data:application/json;base64," + Base64.encodeToString(
+                payload.toByteArray(Charsets.UTF_8),
+                Base64.NO_WRAP
+            )
         }.getOrNull()
     }
 
