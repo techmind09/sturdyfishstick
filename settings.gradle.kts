@@ -19,6 +19,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "sturdyfishstick"
 
+include(":DesiPorn")
 include(":FullPorn")
 include(":XmoviesForYou")
 include(":Watchporn")
