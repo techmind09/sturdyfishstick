@@ -8,6 +8,5 @@ import android.content.Context
 class WatchPornPlugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(BrazzPW())
-        registerMainAPI(FullVideosProvider())
     }
 }
