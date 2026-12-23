@@ -1,9 +1,18 @@
 package com.sturdyfishstick
 
+import android.util.Base64
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 class ThePornBangProvider : MainAPI() {
     override var mainUrl = "https://www.thepornbang.com"
@@ -12,6 +21,24 @@ class ThePornBangProvider : MainAPI() {
     override var lang = "en"
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.NSFW)
+
+    private val userAgent =
+        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+    private val okAppKey = "CBAFJIICABABABABA"
+    private val okFields =
+        "video.url_tiny,video.url_low,video.url_high,video.url_medium,video.url_quadhd,video.url_mobile,video.url_ultrahd,video.url_fullhd,"
+
+    private val okQualityMap = listOf(
+        "url_ultrahd" to ("2160p" to 2160),
+        "url_quadhd" to ("1440p" to 1440),
+        "url_fullhd" to ("1080p" to 1080),
+        "url_high" to ("720p" to 720),
+        "url_medium" to ("480p" to 480),
+        "url_low" to ("360p" to 360),
+        "url_tiny" to ("240p" to 240),
+        "url_mobile" to ("144p" to 144)
+    )
 
     override val mainPage = mainPageOf(
         // Main Sections
@@ -126,7 +153,7 @@ class ThePornBangProvider : MainAPI() {
             "${request.data.trimEnd('/')}/$page/"
         }
 
-        val document = app.get(url).document
+        val document = app.get(url, headers = mapOf("User-Agent" to userAgent)).document
         val items = document.select("div.thumbs div.row.item")
             .mapNotNull { it.toSearchResult() }
             .distinctBy { it.url }
@@ -146,14 +173,14 @@ class ThePornBangProvider : MainAPI() {
         val encodedQuery = URLEncoder.encode(slug, "UTF-8")
         val searchUrl = "$mainUrl/search/$encodedQuery/"
 
-        val document = app.get(searchUrl).document
+        val document = app.get(searchUrl, headers = mapOf("User-Agent" to userAgent)).document
         return document.select("div.thumbs div.row.item")
             .mapNotNull { it.toSearchResult() }
             .distinctBy { it.url }
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val document = app.get(url).document
+        val document = app.get(url, headers = mapOf("User-Agent" to userAgent)).document
 
         val title = document.selectFirst("h1.title-name")?.text()?.trim()
             ?.takeIf { it.isNotBlank() }
@@ -199,14 +226,232 @@ class ThePornBangProvider : MainAPI() {
         }
     }
 
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        if (clean.length < 2 || clean.length % 2 != 0) return ByteArray(0)
+        val data = ByteArray(clean.length / 2)
+        var i = 0
+        while (i < clean.length) {
+            val hi = Character.digit(clean[i], 16)
+            val lo = Character.digit(clean[i + 1], 16)
+            if (hi == -1 || lo == -1) return ByteArray(0)
+            data[i / 2] = ((hi shl 4) + lo).toByte()
+            i += 2
+        }
+        return data
+    }
+
+    private fun decryptSessionKey(b64Json: String, passphrase: String): String? {
+        return try {
+            val jsonStr = String(Base64.decode(b64Json, Base64.DEFAULT), Charsets.UTF_8)
+            val obj = JSONObject(jsonStr)
+            val cipherBytes = Base64.decode(obj.getString("ciphertext"), Base64.DEFAULT)
+            val ivBytes = hexToBytes(obj.getString("iv"))
+            val saltHex = obj.getString("salt")
+            val iterations = obj.optInt("iterations", 999)
+            if (ivBytes.size != 16) return null
+
+            val saltCandidates = listOfNotNull(
+                hexToBytes(saltHex).takeIf { it.isNotEmpty() },
+                saltHex.toByteArray(Charsets.UTF_8).takeIf { it.isNotEmpty() }
+            )
+            val algorithms = listOf(
+                "PBKDF2WithHmacSHA512",
+                "PBKDF2WithHmacSHA256",
+                "PBKDF2WithHmacSHA1"
+            )
+            val keySizes = listOf(256, 128)
+            val passChars = passphrase.toCharArray()
+
+            for (algo in algorithms) {
+                for (saltBytes in saltCandidates) {
+                    for (keySize in keySizes) {
+                        try {
+                            val factory = SecretKeyFactory.getInstance(algo)
+                            val spec = PBEKeySpec(passChars, saltBytes, iterations, keySize)
+                            val keyBytes = factory.generateSecret(spec).encoded
+                            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                            cipher.init(
+                                Cipher.DECRYPT_MODE,
+                                SecretKeySpec(keyBytes, "AES"),
+                                IvParameterSpec(ivBytes)
+                            )
+                            val plain = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+                                .trim()
+                                .trim('"')
+                            if (plain.length in 10..200 && plain.all { it.code in 33..126 }) {
+                                return plain
+                            }
+                        } catch (_: Throwable) {
+                            // Try next hash / salt encoding / key size
+                        }
+                    }
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private suspend fun parseOkRuStreams(
+        jsonText: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val trimmed = jsonText.trim()
+        val videoObjects = mutableListOf<JSONObject>()
+
+        try {
+            when {
+                trimmed.startsWith("[") -> {
+                    val arr = JSONArray(trimmed)
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { videoObjects.add(it) }
+                    }
+                }
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    if (obj.has("error_code")) return false
+                    val videosArr = obj.optJSONArray("videos")
+                    if (videosArr != null) {
+                        for (i in 0 until videosArr.length()) {
+                            videosArr.optJSONObject(i)?.let { videoObjects.add(it) }
+                        }
+                    } else {
+                        videoObjects.add(obj)
+                    }
+                }
+                else -> return false
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+
+        val validObjects = videoObjects.filter { obj ->
+            okQualityMap.any { (field, _) ->
+                !obj.isNull(field) && obj.optString(field, "").trim().startsWith("http")
+            }
+        }
+        if (validObjects.isEmpty()) return false
+
+        val okHeaders = mapOf(
+            "User-Agent" to userAgent,
+            "Accept" to "*/*"
+        )
+        val seenUrls = mutableSetOf<String>()
+        val multiServer = validObjects.size > 1
+        var emitted = false
+
+        validObjects.forEachIndexed { index, obj ->
+            okQualityMap.forEach { (field, meta) ->
+                if (!obj.isNull(field)) {
+                    val streamUrl = obj.optString(field, "").trim()
+                    if (streamUrl.startsWith("http") && seenUrls.add(streamUrl)) {
+                        val (label, qVal) = meta
+                        val displayName = if (multiServer) {
+                            "${this.name} S${index + 1} $label"
+                        } else {
+                            "${this.name} $label"
+                        }
+                        callback.invoke(
+                            newExtractorLink(
+                                source = this.name,
+                                name = displayName,
+                                url = streamUrl,
+                                type = ExtractorLinkType.VIDEO
+                            ) {
+                                this.referer = "https://ok.ru/"
+                                this.quality = qVal
+                                this.headers = okHeaders
+                            }
+                        )
+                        emitted = true
+                    }
+                }
+            }
+        }
+        return emitted
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val document = app.get(data).document
+        val response = app.get(
+            data,
+            headers = mapOf(
+                "User-Agent" to userAgent,
+                "Referer" to "$mainUrl/"
+            )
+        )
+        val document = response.document
         val scriptData = document.select("script").joinToString("\n") { it.data() }
+
+        // 1. Primary: generate_mp4() se session_key decrypt karke seedha OK.ru API call karein
+        val genRegex = Regex(
+            """generate_mp4\s*\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]*)['"])?\s*\)"""
+        )
+        val genMatch = genRegex.find(scriptData)
+        if (genMatch != null) {
+            val b64Payload = genMatch.groupValues[1]
+            val passphrase = genMatch.groupValues[2]
+            val vids = genMatch.groupValues[3].trim()
+            val sessionKey = decryptSessionKey(b64Payload, passphrase)
+
+            if (!sessionKey.isNullOrBlank() && vids.isNotBlank()) {
+                val okUrl = buildString {
+                    append("https://api.ok.ru/fb.do")
+                    append("?application_key=").append(okAppKey)
+                    append("&fields=").append(URLEncoder.encode(okFields, "UTF-8"))
+                    append("&method=video.get")
+                    append("&session_key=").append(URLEncoder.encode(sessionKey, "UTF-8"))
+                    append("&vids=").append(vids)
+                }
+                try {
+                    val okResponse = app.get(okUrl, headers = mapOf("User-Agent" to userAgent))
+                    if (parseOkRuStreams(okResponse.text, callback)) {
+                        return true
+                    }
+                } catch (_: Throwable) {
+                    // Fallback below
+                }
+            }
+        }
+
+        // 2. Fallback: WebViewResolver se live api.ok.ru/fb.do call intercept karein
+        try {
+            val webResp = app.get(
+                data,
+                headers = mapOf(
+                    "User-Agent" to userAgent,
+                    "Referer" to "$mainUrl/"
+                ),
+                interceptor = WebViewResolver(Regex("""https?://api\.ok\.ru/fb\.do.*"""))
+            )
+            if (parseOkRuStreams(webResp.text, callback)) {
+                return true
+            }
+        } catch (_: Throwable) {
+            // Fallback below
+        }
+
+        // 3. Last fallback: flashvars direct MP4 links
+        val cookieHeader = response.cookies.entries
+            .joinToString("; ") { "${it.key}=${it.value}" }
+
+        val streamHeaders = mutableMapOf(
+            "User-Agent" to userAgent,
+            "Origin" to mainUrl,
+            "Accept" to "*/*",
+            "Sec-Fetch-Dest" to "video",
+            "Sec-Fetch-Mode" to "no-cors",
+            "Sec-Fetch-Site" to "same-origin"
+        )
+        if (cookieHeader.isNotBlank()) {
+            streamHeaders["Cookie"] = cookieHeader
+        }
 
         val urlRegex = Regex("""(video(?:_alt)?_url\d*)\s*:\s*['"](https?://[^'"]+\.mp4[^'"]*)['"]""")
         val labelRegex = Regex("""(video(?:_alt)?_url\d*)_text\s*:\s*['"]([^'"]+)['"]""")
@@ -231,16 +476,21 @@ class ThePornBangProvider : MainAPI() {
             .toList()
 
         if (streams.isNotEmpty()) {
+            val rnd = System.currentTimeMillis()
             streams.forEach { (_, qualityLabel, streamUrl) ->
+                val sep = if (streamUrl.contains("?")) "&" else "?"
+                val playUrl = "$streamUrl${sep}rnd=$rnd"
+
                 callback.invoke(
                     newExtractorLink(
                         source = this.name,
                         name = "${this.name} ${qualityLabel}p",
-                        url = streamUrl,
+                        url = playUrl,
                         type = ExtractorLinkType.VIDEO
                     ) {
                         this.referer = data
                         this.quality = getQualityFromName(qualityLabel)
+                        this.headers = streamHeaders
                     }
                 )
             }
@@ -260,6 +510,7 @@ class ThePornBangProvider : MainAPI() {
                 ) {
                     this.referer = data
                     this.quality = Qualities.Unknown.value
+                    this.headers = streamHeaders
                 }
             )
             return true
