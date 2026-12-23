@@ -8,10 +8,8 @@ import android.content.Context
 class Plugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(WatchPorn())
-        registerMainAPI(ThePornBangProvider())
         registerMainAPI(TaboodaddyProvider())
         registerMainAPI(BrazzPW())
-        registerMainAPI(PornHD3xProvider())
         registerMainAPI(FullVideosProvider())
     }
 }
