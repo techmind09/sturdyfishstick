@@ -73,7 +73,11 @@ class PornHD3xProvider : MainAPI() {
             else -> "${request.data}/page-$page"
         }
 
-        val document = app.get(url, referer = "$mainUrl/", headers = mapOf("User-Agent" to CHROME_UA)).document
+        val document = app.get(
+            url,
+            referer = "$mainUrl/",
+            headers = mapOf("User-Agent" to CHROME_UA)
+        ).document
         val items = document.select("div.movies-list > div.ml-item")
             .mapNotNull { it.toSearchResponse() }
             .distinctBy { it.url }
@@ -124,7 +128,11 @@ class PornHD3xProvider : MainAPI() {
                 "$mainUrl/search/$encoded/page-$page"
             }
 
-            val document = app.get(searchUrl, referer = "$mainUrl/", headers = mapOf("User-Agent" to CHROME_UA)).document
+            val document = app.get(
+                searchUrl,
+                referer = "$mainUrl/",
+                headers = mapOf("User-Agent" to CHROME_UA)
+            ).document
             val pageItems = document.select("div.movies-list > div.ml-item")
                 .mapNotNull { it.toSearchResponse() }
             if (pageItems.isEmpty()) break
@@ -135,7 +143,11 @@ class PornHD3xProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val document = app.get(url, referer = "$mainUrl/", headers = mapOf("User-Agent" to CHROME_UA)).document
+        val document = app.get(
+            url,
+            referer = "$mainUrl/",
+            headers = mapOf("User-Agent" to CHROME_UA)
+        ).document
 
         val title = document.selectFirst("div.mvic-desc h3")?.text()?.trim()
             ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
@@ -180,15 +192,79 @@ class PornHD3xProvider : MainAPI() {
             .replace("&amp;", "&")
     }
 
+    private fun resolveAgainst(rawUrl: String, baseOrigin: String): String {
+        val trimmed = unescapeUrl(rawUrl)
+        return when {
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("/") -> "${baseOrigin.trimEnd('/')}$trimmed"
+            else -> "${baseOrigin.trimEnd('/')}/$trimmed"
+        }
+    }
+
     private fun isBlockedUrl(url: String): Boolean {
         val lower = url.lowercase()
         return BLOCKED_HOST_KEYWORDS.any { lower.contains(it) }
     }
 
+    private fun getHost(url: String): String? = runCatching {
+        URI(url).host?.lowercase()
+    }.getOrNull()
+
     private fun getOrigin(url: String): String? = runCatching {
         val uri = URI(url)
         if (uri.scheme != null && uri.host != null) "${uri.scheme}://${uri.host}" else null
     }.getOrNull()
+
+    private fun sameSiteDomain(urlA: String, urlB: String): Boolean {
+        val hostA = getHost(urlA) ?: return false
+        val hostB = getHost(urlB) ?: return false
+        if (hostA == hostB) return true
+        val rootA = hostA.split(".").takeLast(2).joinToString(".")
+        val rootB = hostB.split(".").takeLast(2).joinToString(".")
+        return rootA.isNotBlank() && rootA == rootB
+    }
+
+    private fun resolveQuality(labelHint: String?): Int {
+        if (labelHint.isNullOrBlank()) return Qualities.P720.value
+        val parsed = getQualityFromString(labelHint)
+        if (parsed != Qualities.Unknown.value) return parsed
+        return Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE)
+            .find(labelHint)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: Qualities.P720.value
+    }
+
+    private data class PlaylistSourceEntry(
+        val file: String,
+        val label: String?
+    )
+
+    /**
+     * Parses the site's JSON response even when served with Content-Type: text/html
+     * and leading blank lines, intentionally ignoring misleading "type":"video/mp4" on .m3u8 files.
+     * Example:
+     * {"playlist":[{"image":"...","sources":[{"file":"https://.../u8lmahqjne.m3u8?...","type":"video/mp4","label":"720p","default":"true"}],"tracks":null}],"embed":false}
+     */
+    private fun extractPlaylistSources(body: String): List<PlaylistSourceEntry> {
+        val jsonStart = body.indexOf('{')
+        if (jsonStart < 0) return emptyList()
+        val jsonText = body.substring(jsonStart).trim()
+
+        val sourceObjectRegex = Regex("""\{[^{}]*["]file["]\s*:\s*["][^"]+["][^{}]*\}""")
+        val fileFieldRegex = Regex("""["]file["]\s*:\s*["]([^"]+)["]""")
+        val labelFieldRegex = Regex("""["]label["]\s*:\s*["]([^"]+)["]""")
+
+        val results = mutableListOf<PlaylistSourceEntry>()
+        sourceObjectRegex.findAll(jsonText).forEach { match ->
+            val obj = match.value
+            val file = fileFieldRegex.find(obj)?.groupValues?.getOrNull(1)?.let(::unescapeUrl)
+            if (!file.isNullOrBlank()) {
+                val label = labelFieldRegex.find(obj)?.groupValues?.getOrNull(1)?.trim()
+                results.add(PlaylistSourceEntry(file = file, label = label))
+            }
+        }
+        return results
+    }
 
     private fun looksLikeErrorBody(prefix: String, contentType: String): Boolean {
         val ct = contentType.lowercase()
@@ -206,13 +282,16 @@ class PornHD3xProvider : MainAPI() {
     private data class ProbeResult(
         val url: String,
         val isHls: Boolean,
+        val isMasterPlaylist: Boolean,
         val referer: String,
         val headers: Map<String, String>
     )
 
     /**
-     * Probes stream URL with both no-referrer (matches <meta name="referrer" content="no-referrer">)
-     * and page-referer profiles so ExoPlayer does not receive 403/HTML bytes (ERROR_CODE_PARSING_CONTAINER_MALFORMED 3001).
+     * Probes stream URL with three header profiles (no-referrer first to match
+     * <meta name="referrer" content="no-referrer">, then origin-only referer, then
+     * full page referer + Origin). Avoids leaking pornhd3x.tv cookies to third-party CDNs
+     * like backup.cdnamz.me. Detects HLS from actual #EXTM3U body rather than JSON "type".
      */
     private suspend fun probeStream(
         url: String,
@@ -226,19 +305,23 @@ class PornHD3xProvider : MainAPI() {
             "User-Agent" to CHROME_UA,
             "Accept" to "*/*"
         )
-        if (!cookieHeader.isNullOrBlank()) {
+        if (!cookieHeader.isNullOrBlank() && sameSiteDomain(url, refererUrl)) {
             baseHeaders["Cookie"] = cookieHeader
         }
 
-        val withRefHeaders = baseHeaders.toMutableMap().apply {
+        val withOriginHeaders = baseHeaders.toMutableMap().apply {
             if (!origin.isNullOrBlank()) put("Origin", origin)
         }
 
-        // Try no-referrer first when the site uses meta no-referrer, then with referer + Origin
-        val profiles = listOf(
-            "" to baseHeaders.toMap(),
-            refererUrl to withRefHeaders.toMap()
-        )
+        val profiles = buildList {
+            add("" to baseHeaders.toMap())
+            if (!origin.isNullOrBlank()) {
+                add("$origin/" to baseHeaders.toMap())
+                add(refererUrl to withOriginHeaders.toMap())
+            } else {
+                add(refererUrl to baseHeaders.toMap())
+            }
+        }
 
         for ((candidateRef, candidateHeaders) in profiles) {
             val probeHeaders = if (isProbablyHls) {
@@ -256,21 +339,25 @@ class PornHD3xProvider : MainAPI() {
                 res.okhttpResponse.use { ok ->
                     if (!ok.isSuccessful) return@use null
                     val contentType = ok.header("Content-Type").orEmpty()
-                    val peek = ok.peekBody(1024L).string()
+                    val ctLower = contentType.lowercase()
+                    val peekLimit = if (isProbablyHls || ctLower.contains("mpegurl")) 65_536L else 1_024L
+                    val peek = ok.peekBody(peekLimit).string()
                     val trimmed = peek.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
 
                     val detectedHls = trimmed.startsWith("#EXTM3U")
                     if (detectedHls) {
+                        val isMaster = peek.contains("#EXT-X-STREAM-INF", ignoreCase = true)
                         return@use ProbeResult(
                             url = ok.request.url.toString().ifBlank { url },
                             isHls = true,
+                            isMasterPlaylist = isMaster,
                             referer = candidateRef,
                             headers = candidateHeaders
                         )
                     }
 
-                    // If URL claimed .m3u8 but body is not #EXTM3U, skip to avoid 3001
-                    if (isProbablyHls) return@use null
+                    // If URL claimed .m3u8 or mpegurl but body is not #EXTM3U, skip to avoid 3001
+                    if (isProbablyHls || ctLower.contains("mpegurl")) return@use null
 
                     // Reject HTML/JSON/XML/empty responses that cause ERROR_CODE_PARSING_CONTAINER_MALFORMED (3001)
                     if (looksLikeErrorBody(peek, contentType)) return@use null
@@ -283,6 +370,7 @@ class PornHD3xProvider : MainAPI() {
                     ProbeResult(
                         url = ok.request.url.toString().ifBlank { url },
                         isHls = false,
+                        isMasterPlaylist = false,
                         referer = candidateRef,
                         headers = candidateHeaders
                     )
@@ -304,63 +392,85 @@ class PornHD3xProvider : MainAPI() {
         var foundLinks = false
         val seenUrls = mutableSetOf<String>()
 
+        val pageResponse = app.get(
+            data,
+            referer = "$mainUrl/",
+            headers = mapOf("User-Agent" to CHROME_UA)
+        )
+        val effectivePageUrl = pageResponse.url.ifBlank { data }
+        val pageOrigin = getOrigin(effectivePageUrl) ?: mainUrl
+        val document = pageResponse.document
+        val pageCookies = pageResponse.cookies.takeIf { it.isNotEmpty() }
+            ?.entries?.joinToString("; ") { "${it.key}=${it.value}" }
+
         suspend fun emitStream(
             rawUrl: String,
             label: String = name,
-            refererUrl: String = data,
-            cookieHeader: String? = null
+            qualityHint: String? = null,
+            refererUrl: String = effectivePageUrl,
+            cookieHeader: String? = pageCookies,
+            forceProbe: Boolean = false
         ) {
-            val cleanUrl = fixUrl(unescapeUrl(rawUrl))
+            val cleanUrl = resolveAgainst(rawUrl, pageOrigin)
             if (cleanUrl.isBlank() || cleanUrl.startsWith("blob:") || isBlockedUrl(cleanUrl)) return
             if (!seenUrls.add(cleanUrl)) return
 
-            if (cleanUrl.contains(".m3u8", ignoreCase = true) || cleanUrl.contains(".mp4", ignoreCase = true)) {
+            val looksLikeMedia = forceProbe ||
+                cleanUrl.contains(".m3u8", ignoreCase = true) ||
+                cleanUrl.contains(".mp4", ignoreCase = true)
+
+            if (looksLikeMedia) {
                 val probe = probeStream(cleanUrl, refererUrl, cookieHeader) ?: return
+                val fallbackQuality = resolveQuality(qualityHint)
 
                 if (probe.isHls) {
-                    val m3u8Headers = probe.headers.toMutableMap().apply {
-                        if (probe.referer.isNotBlank()) put("Referer", probe.referer)
-                    }
-                    val m3u8Links = runCatching {
-                        M3u8Helper.generateM3u8(
-                            source = label,
-                            streamUrl = probe.url,
-                            referer = probe.referer,
-                            headers = m3u8Headers
-                        )
-                    }.getOrDefault(emptyList())
-
-                    if (m3u8Links.isNotEmpty()) {
-                        m3u8Links.forEach { link ->
-                            callback.invoke(link)
-                            foundLinks = true
+                    if (probe.isMasterPlaylist) {
+                        val m3u8Headers = probe.headers.toMutableMap().apply {
+                            if (probe.referer.isNotBlank()) put("Referer", probe.referer)
                         }
-                    } else {
-                        callback.invoke(
-                            newExtractorLink(
+                        val m3u8Links = runCatching {
+                            M3u8Helper.generateM3u8(
                                 source = label,
-                                name = label,
-                                url = probe.url,
-                                type = ExtractorLinkType.M3U8
-                            ) {
-                                this.referer = probe.referer
-                                this.headers = probe.headers
-                                this.quality = Qualities.P720.value
+                                streamUrl = probe.url,
+                                referer = probe.referer,
+                                headers = m3u8Headers
+                            )
+                        }.getOrDefault(emptyList())
+
+                        if (m3u8Links.isNotEmpty()) {
+                            m3u8Links.forEach { link ->
+                                callback.invoke(link)
+                                foundLinks = true
                             }
-                        )
-                        foundLinks = true
+                            return
+                        }
                     }
+
+                    // Single-variant media playlist (e.g. backup.cdnamz.me u8lmahqjne.m3u8) or M3u8Helper fallback
+                    callback.invoke(
+                        newExtractorLink(
+                            source = label,
+                            name = if (!qualityHint.isNullOrBlank()) "$label $qualityHint" else label,
+                            url = probe.url,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = probe.referer
+                            this.headers = probe.headers
+                            this.quality = fallbackQuality
+                        }
+                    )
+                    foundLinks = true
                 } else {
                     callback.invoke(
                         newExtractorLink(
                             source = label,
-                            name = label,
+                            name = if (!qualityHint.isNullOrBlank()) "$label $qualityHint" else label,
                             url = probe.url,
                             type = ExtractorLinkType.VIDEO
                         ) {
                             this.referer = probe.referer
                             this.headers = probe.headers
-                            this.quality = Qualities.P720.value
+                            this.quality = fallbackQuality
                         }
                     )
                     foundLinks = true
@@ -372,15 +482,10 @@ class PornHD3xProvider : MainAPI() {
             }
         }
 
-        val pageResponse = app.get(data, referer = "$mainUrl/", headers = mapOf("User-Agent" to CHROME_UA))
-        val document = pageResponse.document
-        val pageCookies = pageResponse.cookies.takeIf { it.isNotEmpty() }
-            ?.entries?.joinToString("; ") { "${it.key}=${it.value}" }
-
         // 1. Check direct iframe embed if already populated
         val iframeSrc = document.selectFirst("#iframe-embed")?.attr("src")?.trim().orEmpty()
         if (iframeSrc.isNotBlank()) {
-            emitStream(iframeSrc, "$name Embed", data, pageCookies)
+            emitStream(iframeSrc, "$name Embed")
         }
 
         // 2. Extract movie UUID and server IDs (#uuid / var movie / #list-eps)
@@ -400,25 +505,53 @@ class PornHD3xProvider : MainAPI() {
             RegexOption.IGNORE_CASE
         )
 
-        // 3. Inspect site player scripts (direct.js / ssl.js / fix.js) for AJAX endpoints
+        // 3. Inspect site player scripts (direct.js / ssl.js / fix.js / movies.*.js) for AJAX playlist endpoints
         if (!foundLinks && !movieId.isNullOrBlank()) {
             val scriptUrls = document.select("script[src]")
-                .map { fixUrl(it.attr("src")) }
+                .map { resolveAgainst(it.attr("src"), pageOrigin) }
                 .filter {
-                    it.contains("direct.js") || it.contains("ssl.js") || it.contains("fix.js")
+                    it.contains("direct.js") ||
+                        it.contains("ssl.js") ||
+                        it.contains("fix.js") ||
+                        it.contains("movies.")
                 }
+                .distinct()
 
             val ajaxPaths = mutableSetOf<String>()
+            val jqueryUrlRegex = Regex(
+                """(?:\$\.ajax\([^)]{0,200}?url\s*:\s*|\$\.(?:get|getJSON|post)\(\s*|fetch\(\s*)["']([^"'\s+]+)["']""",
+                RegexOption.IGNORE_CASE
+            )
+
             for (jsUrl in scriptUrls) {
                 runCatching {
-                    val jsText = app.get(jsUrl, referer = data, headers = mapOf("User-Agent" to CHROME_UA)).text
-                    Regex("""["'](/ajax/[^"'?+\s]+)["']""").findAll(jsText).forEach { m ->
-                        ajaxPaths.add(m.groupValues[1])
+                    val jsText = app.get(
+                        jsUrl,
+                        referer = effectivePageUrl,
+                        headers = mapOf("User-Agent" to CHROME_UA)
+                    ).text
+                    Regex("""["'](/?ajax/[^"'?+\s]+)["']""").findAll(jsText).forEach { m ->
+                        val p = m.groupValues[1]
+                        ajaxPaths.add(if (p.startsWith("/")) p else "/$p")
+                    }
+                    jqueryUrlRegex.findAll(jsText).forEach { m ->
+                        val rawPath = m.groupValues[1].trim()
+                        val lower = rawPath.lowercase()
+                        if (rawPath.startsWith("/") &&
+                            !lower.endsWith(".js") &&
+                            !lower.endsWith(".css") &&
+                            !lower.endsWith(".ejs") &&
+                            !isBlockedUrl(rawPath)
+                        ) {
+                            ajaxPaths.add(rawPath.substringBefore("?"))
+                        }
                     }
                     escapedMediaUrlRegex.findAll(jsText).forEach { m ->
-                        val candidate = unescapeUrl(m.value).replace("{id}", movieId).replace("\$id", movieId)
+                        val candidate = unescapeUrl(m.value)
+                            .replace("{id}", movieId)
+                            .replace("\$id", movieId)
                         if (!candidate.contains("{") && !candidate.contains("$")) {
-                            emitStream(candidate, name, data, pageCookies)
+                            emitStream(candidate, name)
                         }
                     }
                 }
@@ -434,42 +567,66 @@ class PornHD3xProvider : MainAPI() {
                 )
             }
 
-            for (path in ajaxPaths) {
+            val ajaxHeaders = buildMap {
+                put("User-Agent", CHROME_UA)
+                put("Accept", "application/json, text/javascript, */*; q=0.01")
+                put("X-Requested-With", "XMLHttpRequest")
+                if (!pageCookies.isNullOrBlank()) put("Cookie", pageCookies)
+            }
+
+            for (path in ajaxPaths.take(8)) {
                 if (foundLinks) break
+                val cleanPath = path.trimEnd('/')
                 for (sv in serverIds) {
                     if (foundLinks) break
-                    val cleanPath = path.trimEnd('/')
                     val endpoints = listOf(
-                        "$mainUrl$cleanPath/$movieId",
-                        "$mainUrl$cleanPath/$movieId/$sv",
-                        "$mainUrl$cleanPath?id=$movieId&sv=$sv"
+                        "$pageOrigin$cleanPath/$movieId",
+                        "$pageOrigin$cleanPath/$movieId/$sv",
+                        "$pageOrigin$cleanPath?id=$movieId&sv=$sv",
+                        "$pageOrigin$cleanPath?movie_id=$movieId&sv=$sv"
                     )
                     for (endpoint in endpoints) {
                         if (foundLinks) break
                         val body = runCatching {
                             app.get(
                                 endpoint,
-                                referer = data,
-                                headers = mapOf(
-                                    "User-Agent" to CHROME_UA,
-                                    "X-Requested-With" to "XMLHttpRequest"
-                                )
+                                referer = effectivePageUrl,
+                                headers = ajaxHeaders
                             ).text
                         }.getOrNull() ?: continue
 
-                        escapedMediaUrlRegex.findAll(body).forEach { match ->
-                            emitStream(match.value, "$name Server $sv", data, pageCookies)
+                        // Primary parser: JSON {"playlist":[{"sources":[{"file":"...","type":"video/mp4","label":"720p"}]}]}
+                        val sources = extractPlaylistSources(body)
+                        for (src in sources) {
+                            emitStream(
+                                rawUrl = src.file,
+                                label = "$name Server $sv",
+                                qualityHint = src.label,
+                                forceProbe = true
+                            )
                         }
 
-                        Regex("""embed_url["']?\s*:\s*["']([^"']+)["']""")
-                            .find(body)?.groupValues?.getOrNull(1)
-                            ?.let { embed -> emitStream(embed, "$name Server $sv", data, pageCookies) }
+                        if (!foundLinks) {
+                            escapedMediaUrlRegex.findAll(body).forEach { match ->
+                                emitStream(match.value, "$name Server $sv")
+                            }
+                        }
+
+                        if (!foundLinks) {
+                            val embedCandidate = Regex("""embed_url["']?\s*:\s*["']([^"']+)["']""")
+                                .find(body)?.groupValues?.getOrNull(1)
+                                ?: Regex("""["]embed["]\s*:\s*["]([^"]+)["]""")
+                                    .find(body)?.groupValues?.getOrNull(1)
+                            embedCandidate?.let { embed ->
+                                emitStream(embed, "$name Server $sv")
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 4. WebViewResolver fallback: JWPlayer initializes and requests the HLS .m3u8 stream on page load
+        // 4. WebViewResolver fallback: intercepts JWPlayer HLS request (e.g. backup.cdnamz.me/playlists/.../*.m3u8?md5=...)
         if (!foundLinks) {
             val streamRegex = Regex(
                 """^https?://(?!(?:[^/]*\.)?(?:tsyndicate|trafficdeposit|flixcdn|google|googletagmanager|yandex|facebook|cloudflareinsights|jwpcdn|doubleclick|exoclick|juicyads)\.)[^"'\s]+\.(?:m3u8|mp4)(?:\?[^"'\s]*)?$""",
@@ -477,8 +634,8 @@ class PornHD3xProvider : MainAPI() {
             )
 
             val resolved = app.get(
-                data,
-                referer = "$mainUrl/",
+                effectivePageUrl,
+                referer = "$pageOrigin/",
                 interceptor = WebViewResolver(
                     interceptUrl = streamRegex,
                     useOkhttp = false,
@@ -491,8 +648,14 @@ class PornHD3xProvider : MainAPI() {
                 ?.entries?.joinToString("; ") { "${it.key}=${it.value}" }
                 ?: pageCookies
 
-            if (interceptedUrl != data && streamRegex.matches(interceptedUrl)) {
-                emitStream(interceptedUrl, name, data, wvCookies)
+            if (interceptedUrl != effectivePageUrl && streamRegex.matches(interceptedUrl)) {
+                emitStream(
+                    rawUrl = interceptedUrl,
+                    label = name,
+                    refererUrl = effectivePageUrl,
+                    cookieHeader = wvCookies,
+                    forceProbe = true
+                )
             }
         }
 
