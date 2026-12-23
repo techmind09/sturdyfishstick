@@ -228,6 +228,7 @@ class ThePornBangProvider : MainAPI() {
             Triple(qualityValue, qualityLabel, streamUrl)
         }.distinctBy { it.third }
             .sortedByDescending { it.first }
+            .toList()
 
         if (streams.isNotEmpty()) {
             streams.forEach { (_, qualityLabel, streamUrl) ->
