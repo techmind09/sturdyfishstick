@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import android.util.Base64
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
@@ -422,6 +423,92 @@ class PornHD3xProvider : MainAPI() {
             trimmed.startsWith("{")
     }
 
+    private data class HlsSegmentCheck(
+        val totalSegments: Int,
+        val validCount: Int,
+        val invalidCount: Int
+    )
+
+    private fun extractM3u8Segments(playlistText: String, baseUrl: String): List<String> {
+        val baseUri = runCatching { URI(baseUrl) }.getOrNull()
+        return playlistText.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("#") }
+            .map { line ->
+                when {
+                    line.startsWith("http://") || line.startsWith("https://") -> line
+                    line.startsWith("//") -> "https:$line"
+                    baseUri != null -> runCatching { baseUri.resolve(line).toString() }.getOrElse { line }
+                    else -> line
+                }
+            }
+            .toList()
+    }
+
+    private suspend fun verifyHlsPlaylistSegments(
+        playlistUrl: String,
+        referer: String,
+        headers: Map<String, String>
+    ): HlsSegmentCheck? {
+        val text = runCatching {
+            app.get(playlistUrl, referer = referer.ifBlank { null }, headers = headers).text
+        }.getOrNull() ?: return null
+        if (!text.trimStart().startsWith("#EXTM3U")) return null
+
+        val segs = extractM3u8Segments(text, playlistUrl)
+        if (segs.isEmpty()) return null
+
+        // Sample start, mid, and end segments (fast check so ExoPlayer doesn't hit 3001 mid-video)
+        val indices = buildList {
+            add(0)
+            if (segs.size > 2) add(segs.size / 2)
+            if (segs.size > 1) add(segs.lastIndex)
+        }.distinct()
+
+        var valid = 0
+        var invalid = 0
+        for (idx in indices) {
+            val segUrl = segs[idx]
+            val ok = runCatching {
+                val res = app.get(
+                    url = segUrl,
+                    referer = referer.ifBlank { null },
+                    headers = headers + ("Range" to "bytes=0-187")
+                )
+                res.okhttpResponse.use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val body = resp.peekBody(256L).bytes()
+                    if (body.isEmpty()) return@use false
+                    val headText = String(body.take(32).toByteArray()).trimStart().lowercase()
+                    if (headText.startsWith("<!doc") || headText.startsWith("<html") || headText.startsWith("{")) {
+                        return@use false
+                    }
+                    // MPEG-TS sync byte (0x47) or fMP4 box ('ftyp' / 'moof' / 'styp')
+                    val hasTsSync = body[0] == 0x47.toByte()
+                    val hasMp4Box = body.size >= 8 && (
+                        (body[4] == 'f'.code.toByte() && body[5] == 't'.code.toByte() && body[6] == 'y'.code.toByte() && body[7] == 'p'.code.toByte()) ||
+                        (body[4] == 'm'.code.toByte() && body[5] == 'o'.code.toByte() && body[6] == 'o'.code.toByte() && body[7] == 'f'.code.toByte()) ||
+                        (body[4] == 's'.code.toByte() && body[5] == 't'.code.toByte() && body[6] == 'y'.code.toByte() && body[7] == 'p'.code.toByte())
+                    )
+                    hasTsSync || hasMp4Box || body.size >= 188
+                }
+            }.getOrDefault(false)
+            if (ok) valid++ else invalid++
+        }
+        return HlsSegmentCheck(segs.size, valid, invalid)
+    }
+
+    private fun buildDirectDataUri(hlsUrl: String, headers: Map<String, String>): String? {
+        return runCatching {
+            val payload = """{"url":"$hlsUrl","headers":${
+                headers.entries.joinToString(prefix = "{", postfix = "}") { (k, v) ->
+                    ""${k.replace(""", "\"")}":"${v.replace(""", "\"")}""
+                }
+            }}"""
+            "data:application/json;base64," + Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        }.getOrNull()
+    }
+
     private data class ProbeResult(
         val url: String,
         val isHls: Boolean,
@@ -567,10 +654,13 @@ class PornHD3xProvider : MainAPI() {
                 val fallbackQuality = resolveQuality(qualityHint)
 
                 if (probe.isHls) {
+                    val m3u8Headers = probe.headers.toMutableMap().apply {
+                        if (probe.referer.isNotBlank()) put("Referer", probe.referer)
+                    }
+                    val segCheck = verifyHlsPlaylistSegments(probe.url, probe.referer, m3u8Headers)
+                    val linkLabel = if (!qualityHint.isNullOrBlank()) "$label $qualityHint" else label
+
                     if (probe.isMasterPlaylist) {
-                        val m3u8Headers = probe.headers.toMutableMap().apply {
-                            if (probe.referer.isNotBlank()) put("Referer", probe.referer)
-                        }
                         val m3u8Links = runCatching {
                             M3u8Helper.generateM3u8(
                                 source = label,
@@ -589,11 +679,11 @@ class PornHD3xProvider : MainAPI() {
                         }
                     }
 
-                    // Single-variant media playlist (e.g. backup.cdnamz.me u8lmahqjne.m3u8) or M3u8Helper fallback
+                    // Single-variant media playlist (e.g. backup.cdnamz.me u8lmahqjne.m3u8)
                     callback.invoke(
                         newExtractorLink(
                             source = label,
-                            name = if (!qualityHint.isNullOrBlank()) "$label $qualityHint" else label,
+                            name = if (segCheck != null && segCheck.invalidCount > 0) "$linkLabel (HLS-Check)" else linkLabel,
                             url = probe.url,
                             type = ExtractorLinkType.M3U8
                         ) {
@@ -700,9 +790,43 @@ class PornHD3xProvider : MainAPI() {
                 }
             }
 
+            // Direct endpoint observed in WebView log: /ajax/get_sources/<uuid>/<hash>?count=1&mobile=true
+            val directSourcePaths = Regex("""/ajax/get_sources/[A-Za-z0-9_-]+/[a-zA-Z0-9]+(?:\?[^"'\s<>]*)?""")
+                .findAll(document.html())
+                .map { it.value }
+                .distinct()
+                .toList()
+
+            for (dsPath in directSourcePaths) {
+                val dsUrl = "$pageOrigin$dsPath"
+                val body = runCatching {
+                    app.get(
+                        dsUrl,
+                        referer = effectivePageUrl,
+                        headers = mapOf(
+                            "User-Agent" to CHROME_UA,
+                            "Accept" to "application/json, text/javascript, */*; q=0.01",
+                            "X-Requested-With" to "XMLHttpRequest"
+                        )
+                    ).text
+                }.getOrNull() ?: continue
+
+                val sources = extractPlaylistSources(body)
+                for (srcItem in sources) {
+                    emitStream(
+                        rawUrl = srcItem.file,
+                        label = "$name Direct",
+                        qualityHint = srcItem.label,
+                        forceProbe = true
+                    )
+                }
+                if (foundLinks) break
+            }
+
             if (ajaxPaths.isEmpty()) {
                 ajaxPaths.addAll(
                     listOf(
+                        "/ajax/get_sources",
                         "/ajax/movie_embed",
                         "/ajax/movie_sources",
                         "/ajax/v2_get_sources"
@@ -795,7 +919,7 @@ class PornHD3xProvider : MainAPI() {
                 emitStream(
                     rawUrl = interceptedUrl,
                     label = name,
-                    refererUrl = effectivePageUrl,
+                    refererUrl = "",
                     cookieHeader = wvCookies,
                     forceProbe = true
                 )
