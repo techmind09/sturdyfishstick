@@ -284,16 +284,16 @@ class PornHD3xProvider : MainAPI() {
                             ).text
                         }.getOrNull() ?: continue
 
-                        Regex("""https?:\?/\?/[^"'\s<>\]+(?:\.m3u8|\.mp4)[^"'\s<>\]*""")
+                        Regex("""https?:\\?/\\?/(?:\\/|[^"'\s<>\\])+(?:\.m3u8|\.mp4)(?:\\/|[^"'\s<>\\])*""")
                             .findAll(body)
                             .forEach { match ->
-                                val unescaped = match.value.replace("\/", "/")
+                                val unescaped = match.value.replace("\\/", "/")
                                 emitStream(unescaped, "$name Server $sv", data)
                             }
 
                         Regex("""embed_url["']?\s*:\s*["']([^"']+)["']""")
                             .find(body)?.groupValues?.getOrNull(1)
-                            ?.replace("\/", "/")
+                            ?.replace("\\/", "/")
                             ?.let { embed -> emitStream(embed, "$name Server $sv", data) }
                     }
                 }
