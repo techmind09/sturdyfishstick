@@ -2,224 +2,116 @@ package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
-import java.net.URLEncoder
-import java.security.MessageDigest
-import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
-import org.json.JSONObject
+import org.jsoup.nodes.Element
 
-class DesimaalProvider : MainAPI() {
-    override var mainUrl = "https://desimaal.live"
-    override var name = "Desi Blog"
-    override var lang = "hi"
+class FapnadoProvider : MainAPI() {
+    override var mainUrl = "https://www.fapnado.com"
+    override var name = "Fapnado"
     override val hasMainPage = true
+    override var lang = "hi"
+    override val hasQuickSearch = false
+    override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.NSFW)
 
+    // Sirf Indian section ke saare sort/filter tabs (Latest, Top Rated, Longest, Most Commented, Most Favourited, Most Viewed)
     override val mainPage = mainPageOf(
-        "" to "Latest",
-        "trending" to "Trending",
-        // OTT Platforms
-        "ullu" to "Ullu",
-        "wow" to "WoW",
-        "moodx" to "MoodX",
-        "primeplay" to "PrimePlay",
-        "rabbit" to "Rabbit",
-        "atrangii" to "Atrangii",
-        "jugnu" to "Jugnu",
-        "primeshots" to "Prime Shots",
-        "voovi" to "Voovi",
-        "hitprime" to "HitPrime",
-        "digimovieplex" to "Digi Movieplex",
-        "bull" to "Bull",
-        "cineprime" to "CinePrime",
-        "altt" to "ALTT",
-        "hulchul" to "Hulchul",
-        "bigshots" to "BigShots",
-        "kooku" to "Kooku",
-        "hunters" to "Hunters",
-        // Popular Series Franchises
-        "pehredaar" to "Pehredaar",
-        "bekaaboo" to "Bekaaboo",
-        "desi kisse" to "Desi Kisse",
-        "paglet" to "Paglet",
-        "jane anjane mein" to "Jane Anjane Mein",
-        "gaon ki garmi" to "Gaon Ki Garmi",
-        "tadap" to "Tadap",
-        "dunali" to "Dunali",
-        "imli" to "Imli",
-        "sainyaa salman" to "Sainyaa Salman",
-        "namkeen" to "Namkeen",
-        "kavita bhabhi" to "Kavita Bhabhi",
-        "riti riwaj" to "Riti Riwaj",
-        "halala" to "Halala",
-        "kasak" to "Kasak",
-        "size matters" to "Size Matters",
-        "doodh wali" to "Doodh Wali",
-        "rajneeti" to "Rajneeti",
-        "call center" to "Call Center",
-        "madhushala" to "Madhushala",
-        "shiddat mohabb" to "Shiddat Mohabb",
-        "favorite teacher" to "Favorite Teacher",
-        "chawl house" to "Chawl House",
-        "kirdaar" to "Kirdaar",
-        "kaneez" to "Kaneez",
-        "walkman" to "Walkman",
-        "mona home deli" to "Mona Home Deli",
-        "julie" to "Julie",
-        "atm bhabhi" to "ATM Bhabhi",
-        "khul ja sim sim" to "Khul Ja Sim Sim",
-        "charmsukh" to "Charmsukh"
+        "$mainUrl/tags/indian/?sort_by=post_date" to "Indian - Latest",
+        "$mainUrl/tags/indian/?sort_by=rating" to "Indian - Top Rated",
+        "$mainUrl/tags/indian/?sort_by=duration" to "Indian - Longest",
+        "$mainUrl/tags/indian/?sort_by=most_commented" to "Indian - Most Commented",
+        "$mainUrl/tags/indian/?sort_by=most_favourited" to "Indian - Most Favourited",
+        "$mainUrl/tags/indian/" to "Indian - Most Viewed"
     )
 
-    private val apiUrl = "https://api.desimaal.live/api"
-
-    private fun evpBytesToKey(pass: ByteArray, salt: ByteArray, keyLen: Int, ivLen: Int): Pair<ByteArray, ByteArray> {
-        var derived = ByteArray(0)
-        var block = ByteArray(0)
-        val md = MessageDigest.getInstance("MD5")
-        while (derived.size < keyLen + ivLen) {
-            md.reset()
-            md.update(block)
-            md.update(pass)
-            md.update(salt)
-            block = md.digest()
-            derived += block
+    override suspend fun getMainPage(
+        page: Int,
+        request: MainPageRequest
+    ): HomePageResponse {
+        val baseUrl = request.data
+        val url = if (page == 1) {
+            baseUrl
+        } else if (baseUrl.contains("?")) {
+            val parts = baseUrl.split("?", limit = 2)
+            "${parts[0].trimEnd('/')}/$page/?${parts[1]}"
+        } else {
+            "${baseUrl.trimEnd('/')}/$page/"
         }
-        return derived.copyOfRange(0, keyLen) to derived.copyOfRange(keyLen, keyLen + ivLen)
+
+        val document = app.get(url).document
+        val home = document.select("div#list_videos_common_videos_list_items div.col, div.thumbs div.col")
+            .mapNotNull { it.toSearchResult() }
+        return newHomePageResponse(
+            list = HomePageList(
+                name = request.name,
+                list = home,
+                isHorizontalImages = true
+            ),
+            hasNext = home.isNotEmpty()
+        )
     }
 
-    private fun seal(plain: String): String {
-        val salt = ByteArray(8).also { SecureRandom().nextBytes(it) }
-        val (key, iv) = evpBytesToKey(KEY.toByteArray(Charsets.UTF_8), salt, 32, 16)
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
-        val body = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        val out = "Salted__".toByteArray(Charsets.US_ASCII) + salt + body
-        return android.util.Base64.encodeToString(out, android.util.Base64.NO_WRAP)
-    }
+    private fun Element.toSearchResult(): SearchResponse? {
+        val anchor = this.selectFirst("a.thumb-link") ?: return null
+        val href = fixUrlNull(anchor.attr("href")) ?: return null
+        if (!href.contains("fapnado.com/videos/")) return null
 
-    private fun open(b64: String): String? = runCatching {
-        val raw = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP)
-        if (raw.size < 32) return null
-        if (String(raw, 0, 8, Charsets.US_ASCII) != "Salted__") return null
-        val salt = raw.copyOfRange(8, 16)
-        val body = raw.copyOfRange(16, raw.size)
-        val (key, iv) = evpBytesToKey(KEY.toByteArray(Charsets.UTF_8), salt, 32, 16)
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
-        String(cipher.doFinal(body), Charsets.UTF_8)
-    }.getOrNull()
+        val title = anchor.attr("title").ifBlank {
+            this.selectFirst("span.description span.text")?.text()
+        }?.trim() ?: return null
 
-    private suspend fun api(path: String): JSONObject? {
-        val body = runCatching {
-            app.get(
-                "$apiUrl$path",
-                headers = mapOf(
-                    "x-api-token" to seal(System.currentTimeMillis().toString()),
-                    "Content-Type" to "application/json",
-                    "Accept" to "*/*",
-                    "Origin" to mainUrl,
-                    "Referer" to "$mainUrl/",
-                    "User-Agent" to UA
-                ),
-                timeout = 30L
-            ).text
-        }.getOrNull() ?: return null
+        val img = this.selectFirst("img.thumb-img")
+        val posterUrl = fixUrlNull(img?.attr("src") ?: img?.attr("data-src"))
 
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
-        val payload = root.optString("payload", "")
-        if (payload.isBlank()) return root
-        val plain = open(payload) ?: return null
-        return runCatching { JSONObject(plain) }.getOrNull()
-    }
-
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val path = when (request.data) {
-            "trending" -> "/videos?random=true&limit=30"
-            "" -> "/videos?page=$page&limit=30"
-            "ullu", "wow", "moodx", "primeplay", "rabbit", "atrangii", "jugnu", "primeshots", "voovi", "hitprime", "digimovieplex", "bull", "cineprime", "altt", "hulchul", "bigshots", "kooku", "hunters" ->
-                "/videos?ott=${request.data}&page=$page&limit=30"
-            else ->
-                "/videos?series=${URLEncoder.encode(request.name, "UTF-8")}&page=$page&limit=30"
+        return newMovieSearchResponse(title, href, TvType.NSFW) {
+            this.posterUrl = posterUrl
         }
-        val json = api(path) ?: return newHomePageResponse(request.name, emptyList(), false)
-        val items = json.optJSONArray("data").toItems()
-        val hasMore = json.optBoolean("hasMore", false)
-        return newHomePageResponse(request.name, items, hasNext = hasMore && request.data != "trending")
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val q = URLEncoder.encode(query.trim(), "UTF-8")
-        if (q.isBlank()) return emptyList()
-
-        val first = api("/videos/search?q=$q&page=1&limit=30")?.optJSONArray("data").toItems()
-        if (first.isEmpty()) return first
-        val second = api("/videos/search?q=$q&page=2&limit=30")?.optJSONArray("data").toItems()
-        return (first + second).distinctBy { it.url }
-    }
-
-    private fun org.json.JSONArray?.toItems(): List<SearchResponse> {
-        val out = ArrayList<SearchResponse>()
-        if (this == null) return out
-        for (i in 0 until length()) {
-            val o = optJSONObject(i) ?: continue
-            val id = o.optString("_id", "").ifBlank { o.optString("id", "") }
-            val title = o.optString("title", "").ifBlank { o.optString("name", "") }
-            if (id.isBlank() || title.isBlank()) continue
-
-            val poster = o.optString("thumbnail").ifBlank {
-                o.optString("poster").ifBlank { o.optString("image") }
-            }
-
-            out.add(
-                newMovieSearchResponse(title, "$mainUrl/video/$id", TvType.NSFW) {
-                    this.posterUrl = poster.ifBlank { null }
-                }
-            )
-        }
-        return out
+        val cleaned = query.trim().lowercase()
+        val queryWithIndian = if (cleaned.contains("indian")) cleaned else "indian $cleaned"
+        val encodedQuery = queryWithIndian.replace(Regex("\\s+"), "-")
+        val url = "$mainUrl/search/$encodedQuery/"
+        val document = app.get(url).document
+        return document.select("div#list_videos_common_videos_list_items div.col, div.thumbs div.col")
+            .mapNotNull { it.toSearchResult() }
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val id = url.trimEnd('/').substringAfterLast('/')
-        if (id.isBlank()) return null
+        val document = app.get(url).document
 
-        val json = api("/videos/$id") ?: return null
-        val o = json.optJSONObject("data") ?: return null
+        val title = document.selectFirst("h1.title-name")?.text()?.trim()
+            ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
+            ?: return null
 
-        val title = o.optString("title", "Video")
-        val series = o.optString("series", "")
-        val models = o.optJSONArray("models").toStringList()
-        val tags = o.optJSONArray("tags").toStringList()
-        val duration = o.optString("duration", "")
-        val plays = o.optInt("play_count", 0)
+        val poster = fixUrlNull(
+            document.selectFirst("video#pll")?.attr("poster")
+                ?: document.selectFirst("meta[property=og:image]")?.attr("content")
+        )
 
-        val poster = o.optString("thumbnail").ifBlank {
-            o.optString("poster").ifBlank { o.optString("image") }
+        val description = document.selectFirst("div.video-description div.read-more-content")
+            ?.ownText()
+            ?.trim()
+            ?.ifBlank { null }
+            ?: document.selectFirst("meta[name=description]")?.attr("content")?.trim()
+
+        val tags = (
+            document.select("div.collapsible a.btns, div.collapsible a.btn:not(.expand)") +
+                document.select("ul.tags-list a.btn")
+            )
+            .map { it.text().trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        val recommendations = document.select("div#list_videos_related_videos_items div.col")
+            .mapNotNull { it.toSearchResult() }
+
+        return newMovieLoadResponse(title, url, TvType.NSFW, url) {
+            this.posterUrl = poster
+            this.plot = description
+            this.tags = tags
+            this.recommendations = recommendations
         }
-
-        val plot = buildString {
-            if (series.isNotBlank()) appendLine("Series: $series")
-            if (models.isNotEmpty()) appendLine("Cast: ${models.joinToString(", ")}")
-            if (duration.isNotBlank() && duration != "00:00") appendLine("Duration: $duration")
-            if (plays > 0) append("$plays views")
-        }.trim().ifBlank { null }
-
-        return newMovieLoadResponse(title, url, TvType.NSFW, id) {
-            this.posterUrl = poster.ifBlank { null }
-            this.plot = plot
-            this.tags = (tags + models).distinct().take(20)
-            this.year = o.optString("uploadDate").take(4).toIntOrNull()
-        }
-    }
-
-    private fun org.json.JSONArray?.toStringList(): List<String> {
-        if (this == null) return emptyList()
-        val out = ArrayList<String>()
-        for (i in 0 until length()) optString(i).trim().takeIf { it.isNotBlank() }?.let { out.add(it) }
-        return out
     }
 
     override suspend fun loadLinks(
@@ -228,35 +120,70 @@ class DesimaalProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val id = data.trimEnd('/').substringAfterLast('/')
-        if (id.isBlank()) return false
+        val response = app.get(data, referer = mainUrl)
+        val html = response.text
+        val document = response.document
+        val addedUrls = mutableSetOf<String>()
 
-        val json = api("/videos/$id/play-url") ?: return false
-        val video = json.optJSONObject("data")?.optString("video", "").orEmpty()
-        if (video.isBlank()) return false
+        fun emitLink(rawUrl: String, labelHint: String?) {
+            val fixedUrl = fixUrlNull(rawUrl) ?: return
+            if (fixedUrl.contains("_preview") || fixedUrl.contains("/ads/")) return
+            if (!addedUrls.add(fixedUrl)) return
 
-        callback.invoke(
-            newExtractorLink(
-                source = name,
-                name = name,
-                url = video,
-                type = if (video.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-            ) {
-                this.referer = "$mainUrl/"
-                this.quality = Qualities.Unknown.value
-                this.headers = mapOf(
-                    "Referer" to "$mainUrl/",
-                    "User-Agent" to UA
-                )
+            val qualityLabel = when {
+                !labelHint.isNullOrBlank() -> labelHint.trim()
+                fixedUrl.contains("1080p", true) -> "1080p"
+                fixedUrl.contains("720p", true) -> "720p"
+                fixedUrl.contains("480p", true) -> "480p"
+                fixedUrl.contains("360p", true) -> "360p"
+                else -> "HD"
             }
-        )
-        return true
-    }
 
-    private companion object {
-        const val KEY = "c4b5a69d8e7f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b"
+            val quality = when {
+                qualityLabel.contains("1080", true) -> Qualities.P1080.value
+                qualityLabel.contains("720", true) || qualityLabel.equals("HD", true) -> Qualities.P720.value
+                qualityLabel.contains("480", true) -> Qualities.P480.value
+                qualityLabel.contains("360", true) || qualityLabel.equals("Standard", true) -> Qualities.P360.value
+                else -> getQualityFromName(qualityLabel)
+            }
 
-        const val UA = "Mozilla/5.0 (Linux; Android 16; SM-S911B Build/BP4A.251205.006) " +
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.47 Mobile Safari/537.36"
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name = "${this.name} ($qualityLabel)",
+                    url = fixedUrl,
+                    referer = data,
+                    quality = quality
+                )
+            )
+        }
+
+        document.select("video#pll source, video source").forEach { source ->
+            val src = source.attr("src").ifBlank { source.attr("data-src") }
+            val title = source.attr("title").ifBlank { source.attr("label") }
+            emitLink(src, title)
+        }
+
+        val ldJsonUrl = Regex(""""contentUrl"\s*:\s*"([^"]+)"""")
+            .find(html)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.replace("\\/", "/")
+        if (!ldJsonUrl.isNullOrBlank()) {
+            val resHint = Regex(""""height"\s*:\s*"?(\d+)"?""").find(html)?.groupValues?.getOrNull(1)?.let { "${it}p" }
+            emitLink(ldJsonUrl, resHint ?: "HD")
+        }
+
+        Regex("""https?://[^"'\\\s]+/get_file/[^"'\\\s]+""")
+            .findAll(html)
+            .forEach { match ->
+                val candidate = match.value.replace("\\/", "/")
+                if (!candidate.contains("_preview")) {
+                    emitLink(candidate, null)
+                }
+            }
+
+        return addedUrls.isNotEmpty()
     }
 }
+
