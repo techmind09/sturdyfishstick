@@ -13,7 +13,6 @@ class FapnadoProvider : MainAPI() {
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.NSFW)
 
-    // Sirf Indian section ke saare sort/filter tabs (Latest, Top Rated, Longest, Most Commented, Most Favourited, Most Viewed)
     override val mainPage = mainPageOf(
         "$mainUrl/tags/indian/?sort_by=post_date" to "Indian - Latest",
         "$mainUrl/tags/indian/?sort_by=rating" to "Indian - Top Rated",
@@ -125,7 +124,7 @@ class FapnadoProvider : MainAPI() {
         val document = response.document
         val addedUrls = mutableSetOf<String>()
 
-        fun emitLink(rawUrl: String, labelHint: String?) {
+        suspend fun emitLink(rawUrl: String, labelHint: String?) {
             val fixedUrl = fixUrlNull(rawUrl) ?: return
             if (fixedUrl.contains("_preview") || fixedUrl.contains("/ads/")) return
             if (!addedUrls.add(fixedUrl)) return
@@ -148,7 +147,7 @@ class FapnadoProvider : MainAPI() {
             }
 
             callback.invoke(
-                newExtractorLink(
+                ExtractorLink(
                     source = this.name,
                     name = "${this.name} ($qualityLabel)",
                     url = fixedUrl,
