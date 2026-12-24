@@ -147,13 +147,15 @@ class FapnadoProvider : MainAPI() {
             }
 
             callback.invoke(
-                ExtractorLink(
+                newExtractorLink(
                     source = this.name,
                     name = "${this.name} ($qualityLabel)",
                     url = fixedUrl,
-                    referer = data,
-                    quality = quality
-                )
+                    type = INFER_TYPE
+                ) {
+                    this.referer = data
+                    this.quality = quality
+                }
             )
         }
 
