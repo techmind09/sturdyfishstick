@@ -106,6 +106,7 @@ class MyDesiProvider : MainAPI() {
         streamUrl: String,
         refererUrl: String,
         label: String,
+        headers: Map<String, String>? = null,
         callback: (ExtractorLink) -> Unit
     ) {
         val isHls = streamUrl.contains(".m3u8", ignoreCase = true)
@@ -117,6 +118,7 @@ class MyDesiProvider : MainAPI() {
                 type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
                 this.referer = refererUrl
+                if (headers != null) this.headers = headers
                 this.quality = Qualities.Unknown.value
             }
         )
@@ -140,25 +142,112 @@ class MyDesiProvider : MainAPI() {
             if (seenUrls.add(rawUrl)) {
                 found = true
                 val suffix = if (rawUrl.contains(".m3u8", ignoreCase = true)) "HLS" else "MP4"
-                emitStream(rawUrl, refererUrl, "$labelPrefix $suffix", callback)
+                emitStream(rawUrl, refererUrl, "$labelPrefix $suffix", callback = callback)
             }
         }
 
         Regex("""eval\(function\(p,a,c,k,e,[dr]\).*?\)\)""", RegexOption.DOT_MATCHES_ALL)
             .findAll(html)
             .forEach { packed ->
-                val unpacked = getAndUnpack(packed.value)
-                if (!unpacked.isNullOrBlank()) {
-                    mediaRegex.findAll(unpacked).forEach { match ->
-                        val rawUrl = match.value.replace("\\/", "/")
-                        if (seenUrls.add(rawUrl)) {
-                            found = true
-                            val suffix = if (rawUrl.contains(".m3u8", ignoreCase = true)) "Packed HLS" else "Packed MP4"
-                            emitStream(rawUrl, refererUrl, "$labelPrefix $suffix", callback)
-                        }
+                val unpacked = getAndUnpack(packed.value) ?: return@forEach
+                mediaRegex.findAll(unpacked).forEach { match ->
+                    val rawUrl = match.value.replace("\\/", "/")
+                    if (seenUrls.add(rawUrl)) {
+                        found = true
+                        val suffix = if (rawUrl.contains(".m3u8", ignoreCase = true)) "Packed HLS" else "Packed MP4"
+                        emitStream(rawUrl, refererUrl, "$labelPrefix $suffix", callback = callback)
                     }
                 }
             }
+
+        return found
+    }
+
+    private suspend fun extractStchpads(
+        embedUrl: String,
+        refererUrl: String,
+        userAgent: String,
+        seenUrls: MutableSet<String>,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        var found = false
+        val headers = mapOf(
+            "Referer" to refererUrl,
+            "Origin" to originOf(refererUrl),
+            "User-Agent" to userAgent
+        )
+
+        if (loadExtractor(embedUrl, refererUrl, subtitleCallback, callback)) {
+            found = true
+        }
+
+        val res = try {
+            app.get(embedUrl, headers = headers)
+        } catch (_: Exception) {
+            return found
+        }
+
+        val html = res.text
+        val candidates = linkedSetOf<String>()
+
+        Regex("""/get_video\?[^"'`\s<>]+""").findAll(html).forEach { m ->
+            val full = fixUrlNull("${originOf(embedUrl)}${m.value.replace("&amp;", "&")}")
+            if (!full.isNullOrBlank()) candidates.add(full)
+        }
+
+        val tokenMatch = Regex("""get_video\?id=[^&"']+&expires=[^&"']+&ip=[^&"']+&token=([^&"']+)""")
+            .find(html)
+        val baseGetVideoMatch = Regex("""/get_video\?id=[^&"']+&expires=[^&"']+&ip=[^&"']+""")
+            .find(html)
+        val extraTokenMatch = Regex("""['"]token['"]\s*[:=]\s*['"]([^'"]+)['"]|[?&]token=([A-Za-z0-9_-]+)""")
+            .find(html)
+
+        if (tokenMatch != null) {
+            val full = fixUrlNull("${originOf(embedUrl)}/${tokenMatch.value.removePrefix("/").replace("&amp;", "&")}&stream=1")
+            if (!full.isNullOrBlank()) candidates.add(full)
+        } else if (baseGetVideoMatch != null) {
+            val tok = extraTokenMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }
+            if (!tok.isNullOrBlank()) {
+                val full = fixUrlNull("${originOf(embedUrl)}/${baseGetVideoMatch.value.removePrefix("/")}&token=$tok&stream=1")
+                if (!full.isNullOrBlank()) candidates.add(full)
+            }
+        }
+
+        Regex("""eval\(function\(p,a,c,k,e,[dr]\).*?\)\)""", RegexOption.DOT_MATCHES_ALL)
+            .findAll(html)
+            .forEach { packed ->
+                val unpacked = getAndUnpack(packed.value) ?: return@forEach
+                Regex("""/get_video\?[^"'`\s<>]+""").findAll(unpacked).forEach { m ->
+                    val full = fixUrlNull("${originOf(embedUrl)}${m.value.replace("&amp;", "&")}")
+                    if (!full.isNullOrBlank()) candidates.add(full)
+                }
+            }
+
+        val streamHeaders = mapOf(
+            "Referer" to embedUrl,
+            "Origin" to originOf(embedUrl),
+            "Range" to "bytes=0-",
+            "User-Agent" to userAgent
+        )
+
+        for (getVideoUrl in candidates) {
+            val resolvedUrl = try {
+                val check = app.get(getVideoUrl, headers = streamHeaders, allowRedirects = false)
+                check.headers["Location"]?.let { fixUrlNull(it) } ?: getVideoUrl
+            } catch (_: Exception) {
+                getVideoUrl
+            }
+
+            if (seenUrls.add(resolvedUrl)) {
+                found = true
+                emitStream(resolvedUrl, embedUrl, "Stchpads Stream", streamHeaders, callback)
+            }
+        }
+
+        if (extractStreamsFromHtml(html, embedUrl, "Stchpads", seenUrls, callback)) {
+            found = true
+        }
 
         return found
     }
@@ -170,52 +259,74 @@ class MyDesiProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val userAgent =
-            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-        val headers = mapOf("Referer" to mainUrl, "User-Agent" to userAgent)
-        val response = app.get(data, headers = headers)
+            "Mozilla/5.0 (Linux; Android 15; Infinix X6851) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"
+        val postHeaders = mapOf("Referer" to mainUrl, "User-Agent" to userAgent)
+        val response = app.get(data, headers = postHeaders)
         val document = response.document
         val seenUrls = mutableSetOf<String>()
         var found = false
 
         document.select("video source, video[src]").forEach { el ->
-            val src = fixUrlNull(el.attr("src"))
+            val src = fixUrlNull(el.attr("data-src").ifEmpty { el.attr("src") })
             if (!src.isNullOrBlank() && seenUrls.add(src)) {
                 found = true
-                emitStream(src, data, "$name Direct", callback)
+                emitStream(src, data, "$name Direct", callback = callback)
             }
         }
 
-        val iframeUrls = document.select(".entry-content iframe, iframe[src*='tpead.net']")
+        val firstHopEmbeds = document.select(".entry-content iframe, iframe[src*='tpead.net'], iframe[src*='stchpads.co']")
             .mapNotNull { iframe ->
                 fixUrlNull(iframe.attr("data-src").ifEmpty { iframe.attr("src") })
             }
             .distinct()
 
-        for (iframeUrl in iframeUrls) {
-            val embedHeaders = mapOf(
-                "Referer" to data,
-                "Origin" to originOf(data),
-                "User-Agent" to userAgent
-            )
+        val visited = mutableSetOf<String>()
+        val secondHopEmbeds = linkedSetOf<Pair<String, String>>()
 
-            if (loadExtractor(iframeUrl, data, subtitleCallback, callback)) {
+        for (embedUrl in firstHopEmbeds) {
+            if (!visited.add(embedUrl)) continue
+
+            if (embedUrl.contains("stchpads.co", ignoreCase = true)) {
+                if (extractStchpads(embedUrl, data, userAgent, seenUrls, subtitleCallback, callback)) {
+                    found = true
+                }
+                continue
+            }
+
+            if (loadExtractor(embedUrl, data, subtitleCallback, callback)) {
                 found = true
             }
 
             try {
-                val embedRes = app.get(iframeUrl, headers = embedHeaders)
-                embedRes.document.select("video source, video[src]").forEach { el ->
-                    val src = fixUrlNull(el.attr("src"))
-                    if (!src.isNullOrBlank() && seenUrls.add(src)) {
-                        found = true
-                        emitStream(src, iframeUrl, "Tpead Direct", callback)
-                    }
-                }
-                if (extractStreamsFromHtml(embedRes.text, iframeUrl, "Tpead", seenUrls, callback)) {
+                val embedHeaders = mapOf(
+                    "Referer" to data,
+                    "Origin" to originOf(data),
+                    "User-Agent" to userAgent
+                )
+                val embedRes = app.get(embedUrl, headers = embedHeaders)
+                if (extractStreamsFromHtml(embedRes.text, embedUrl, "Embed", seenUrls, callback)) {
                     found = true
                 }
+                embedRes.document.select("iframe[src], iframe[data-src]").forEach { child ->
+                    val childUrl = fixUrlNull(child.attr("data-src").ifEmpty { child.attr("src") })
+                    if (!childUrl.isNullOrBlank() && !childUrl.contains("yandex.ru", true)) {
+                        secondHopEmbeds.add(childUrl to embedUrl)
+                    }
+                }
             } catch (_: Exception) {
-                // Ignore blocked or timed-out embeds if another source succeeds
+                // Ignore blocked or timed-out embeds if another hop succeeds
+            }
+        }
+
+        for ((playerUrl, referer) in secondHopEmbeds) {
+            if (!visited.add(playerUrl)) continue
+
+            if (playerUrl.contains("stchpads.co", ignoreCase = true)) {
+                if (extractStchpads(playerUrl, referer, userAgent, seenUrls, subtitleCallback, callback)) {
+                    found = true
+                }
+            } else if (loadExtractor(playerUrl, referer, subtitleCallback, callback)) {
+                found = true
             }
         }
 
