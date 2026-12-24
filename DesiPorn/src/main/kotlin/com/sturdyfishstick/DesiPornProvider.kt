@@ -12,11 +12,6 @@ class DesiPornProvider : MainAPI() {
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.NSFW)
 
-    private val stopWords = setOf(
-        "desi", "indian", "xxx", "porn", "video", "videos", "sex", "hd",
-        "with", "and", "the", "for", "from", "part", "official", "vid", "by"
-    )
-
     override val mainPage = mainPageOf(
         "$mainUrl/top-all-%d.html" to "Top All",
         "$mainUrl/new-all-%d.html" to "New All",
@@ -104,96 +99,43 @@ class DesiPornProvider : MainAPI() {
         "$mainUrl/wife-page-%d.html" to "Wife"
     )
 
-    private data class PosterEntry(
-        val title: String,
-        val normTitle: String,
-        val tokens: Set<String>,
-        val itemId: String?,
-        val posterUrl: String
-    )
-
-    private fun normalizeTitle(text: String): String =
-        text.lowercase()
-            .replace(Regex("[^a-z0-9\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
-    private fun extractTokens(title: String): Set<String> =
-        normalizeTitle(title)
-            .split(" ")
-            .filter { it.length >= 3 && it !in stopWords }
-            .toSet()
-
-    private fun extractItemId(urlOrTitle: String): String? =
-        Regex("(?:item/|link/|#)([0-9]{5,})").find(urlOrTitle)?.groupValues?.get(1)
-
-    private fun buildPosterIndex(doc: Document): List<PosterEntry> {
-        return doc.select("div.cmain").mapNotNull { card ->
-            val anchor = card.selectFirst("a[href*='/item/'], a[href*='/link/']") ?: return@mapNotNull null
-            val img = card.selectFirst("img")
-            val rawPoster = img?.attr("src")?.takeIf { it.isNotBlank() }?.let(::fixUrl) ?: return@mapNotNull null
-            val title = anchor.attr("title").ifBlank { img?.attr("alt").orEmpty() }.trim()
-            if (title.isBlank()) return@mapNotNull null
-
-            val rawHref = anchor.attr("href").trim()
-            val targetUrl = if (rawHref.contains("url=")) {
-                rawHref.substringAfter("url=").substringBefore("&")
-            } else {
-                rawHref
+    private fun extractImageUrl(img: Element?): String? {
+        if (img == null) return null
+        val candidates = listOf("data-src", "data-original", "data-lazy-src", "src")
+        for (attr in candidates) {
+            val v = img.attr(attr).trim()
+            if (v.isNotBlank() && !v.startsWith("data:image")) {
+                return fixUrl(v)
             }
-
-            PosterEntry(
-                title = title,
-                normTitle = normalizeTitle(title),
-                tokens = extractTokens(title),
-                itemId = extractItemId(targetUrl),
-                posterUrl = rawPoster
-            )
         }
+        return null
     }
 
-    private fun matchPosterByTitle(
-        title: String,
-        targetUrl: String,
-        fallbackPoster: String?,
-        index: List<PosterEntry>
-    ): String? {
-        val cleanFallback = fallbackPoster?.takeIf { it.isNotBlank() }?.let(::fixUrl)
-        val normTarget = normalizeTitle(title)
-        val targetId = extractItemId(targetUrl) ?: extractItemId(title)
+    private fun extractItemId(url: String): String? =
+        Regex("/item/(\\d+)\\.html").find(url)?.groupValues?.get(1)
+            ?: Regex("/link/(\\d+)\\.php").find(url)?.groupValues?.get(1)
 
-        // 1. Exact ID match
-        if (targetId != null) {
-            index.firstOrNull { it.itemId == targetId }?.let { return it.posterUrl }
+    private fun extractPlayerPoster(doc: Document, targetUrl: String): String? {
+        // 1. Fluid player pseudo poster background URL
+        val style = doc.selectFirst("div.fluid_pseudo_poster")?.attr("style").orEmpty()
+        val match = Regex("url\\((?:&quot;|\"|')?([^&\"')]+)(?:&quot;|\"|')?\\)").find(style)
+        val fromStyle = match?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
+        if (fromStyle != null) return fixUrl(fromStyle)
+
+        // 2. Exact item ID match in cards on the page (agar same video card list mein ho)
+        val itemId = extractItemId(targetUrl)
+        if (itemId != null) {
+            val card = doc.select("div.cmain").firstOrNull { el ->
+                val href = el.selectFirst("a[href]")?.attr("href").orEmpty()
+                href.contains("/item/$itemId.html") || href.contains("/link/$itemId.php")
+            }
+            extractImageUrl(card?.selectFirst("img"))?.let { return it }
         }
 
-        // 2. Exact normalized title match
-        if (normTarget.isNotBlank()) {
-            index.firstOrNull { it.normTitle == normTarget }?.let { return it.posterUrl }
-        }
-
-        // 3. Token overlap scoring (strict: kam se kam 2 meaningful words match hon)
-        val targetTokens = extractTokens(title)
-        if (targetTokens.isNotEmpty() && index.isNotEmpty()) {
-            val best = index
-                .map { entry ->
-                    val overlap = entry.tokens.intersect(targetTokens).size
-                    val score = if (entry.tokens.isEmpty()) 0.0 else {
-                        overlap.toDouble() / maxOf(entry.tokens.size, targetTokens.size)
-                    }
-                    Triple(overlap, score, entry.posterUrl)
-                }
-                .filter { it.first >= 2 }
-                .maxWithOrNull(compareBy<Triple<Int, Double, String>> { it.first }.thenBy { it.second })
-
-            if (best != null) return best.third
-        }
-
-        // 4. Apna card/page poster hi rakho
-        return cleanFallback
+        return null
     }
 
-    private fun Element.toSearchResult(index: List<PosterEntry>): AnimeSearchResponse? {
+    private fun Element.toSearchResult(): AnimeSearchResponse? {
         val anchor = selectFirst("a[href*='/item/'], a[href*='/link/']") ?: return null
         val rawHref = anchor.attr("href").trim()
         val targetUrl = if (rawHref.contains("url=")) {
@@ -203,11 +145,9 @@ class DesiPornProvider : MainAPI() {
         }
         val fullUrl = fixUrl(targetUrl)
         val img = selectFirst("img")
-        val rawPoster = img?.attr("src")?.takeIf { it.isNotBlank() }
+        val poster = extractImageUrl(img)
         val title = anchor.attr("title").ifBlank { img?.attr("alt").orEmpty() }.trim()
         if (title.isBlank()) return null
-
-        val poster = matchPosterByTitle(title, fullUrl, rawPoster, index)
 
         return newAnimeSearchResponse(title, fullUrl, TvType.NSFW) {
             posterUrl = poster
@@ -217,8 +157,7 @@ class DesiPornProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = request.data.format(page)
         val doc = app.get(url, referer = mainUrl).document
-        val posterIndex = buildPosterIndex(doc)
-        val items = doc.select("div.cmain").mapNotNull { it.toSearchResult(posterIndex) }
+        val items = doc.select("div.cmain").mapNotNull { it.toSearchResult() }
         val hasNext = doc.selectFirst("a[href*='-page-${page + 1}.html'], a[href*='-${page + 1}.html']") != null
         return newHomePageResponse(request.name, items, hasNext)
     }
@@ -226,36 +165,28 @@ class DesiPornProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val searchUrl = "$mainUrl/?search=${query.trim().replace(" ", "+")}"
         val doc = app.get(searchUrl, referer = mainUrl).document
-        val posterIndex = buildPosterIndex(doc)
-        return doc.select("div.cmain").mapNotNull { it.toSearchResult(posterIndex) }
+        return doc.select("div.cmain").mapNotNull { it.toSearchResult() }
     }
 
     override suspend fun load(url: String): LoadResponse {
         val fixedUrl = fixUrl(url)
         val doc = app.get(fixedUrl, referer = mainUrl).document
-        val posterIndex = buildPosterIndex(doc)
 
-        val rawTitle = doc.selectFirst("title")?.text()
+        val title = doc.selectFirst("title")?.text()
             ?.substringBefore(" - desi porn")
+            ?.replace(Regex("#\\d+$"), "")
             ?.trim()
             .orEmpty()
+            .ifBlank { "DesiPorn Video" }
 
-        val title = rawTitle.replace(Regex("#\\d+$"), "").trim().ifBlank { "DesiPorn Video" }
-
-        val rawPoster = doc.selectFirst("div.fluid_pseudo_poster")?.attr("style")
-            ?.substringAfter("url(\"", "")
-            ?.substringBefore("\")", "")
-            ?.takeIf { it.isNotBlank() }
-            ?: doc.selectFirst("div.cmain img")?.attr("src")
-
-        val poster = matchPosterByTitle(rawTitle.ifBlank { title }, fixedUrl, rawPoster, posterIndex)
+        val poster = extractPlayerPoster(doc, fixedUrl)
 
         val tags = doc.select("div.videobox ~ div.swidth span.tagged a, div.cmain:first-of-type span.tagged a")
             .map { it.text().trim() }
             .filter { it.isNotBlank() }
             .distinct()
 
-        val recommendations = doc.select("div.cmain").mapNotNull { it.toSearchResult(posterIndex) }
+        val recommendations = doc.select("div.cmain").mapNotNull { it.toSearchResult() }
 
         return newMovieLoadResponse(title, fixedUrl, TvType.NSFW, fixedUrl) {
             posterUrl = poster
