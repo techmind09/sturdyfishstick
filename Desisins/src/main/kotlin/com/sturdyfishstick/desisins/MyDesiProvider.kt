@@ -62,8 +62,8 @@ class MyDesiProvider : MainAPI() {
         val title = titleElement.text().trim()
         val href = fixUrlNull(titleElement.attr("href")) ?: return null
         val posterUrl = fixUrlNull(
-            selectFirst(".post-image img")?.let {
-                it.attr("data-src").ifEmpty { it.attr("src") }
+            selectFirst(".post-image img")?.let { img ->
+                img.attr("data-src").ifEmpty { img.attr("src") }
             }
         )
 
@@ -102,61 +102,59 @@ class MyDesiProvider : MainAPI() {
         mainUrl
     }
 
-    private fun extractStreamsFromHtml(
+    private suspend fun emitStream(
+        streamUrl: String,
+        refererUrl: String,
+        label: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val isHls = streamUrl.contains(".m3u8", ignoreCase = true)
+        callback.invoke(
+            newExtractorLink(
+                source = name,
+                name = label,
+                url = streamUrl,
+                type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            ) {
+                this.referer = refererUrl
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+
+    private suspend fun extractStreamsFromHtml(
         html: String,
         refererUrl: String,
         labelPrefix: String,
+        seenUrls: MutableSet<String>,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var found = false
-        val seenUrls = mutableSetOf<String>()
-
         val mediaRegex = Regex(
-            """https?://[^\s"'<>\)]+\.(?:m3u8|mp4)(?:\?[^\s"'<>\)]*)?""",
+            """https?://[^\s"'<>\\)]+\.(?:m3u8|mp4)(?:\?[^\s"'<>\\)]*)?""",
             RegexOption.IGNORE_CASE
         )
 
         mediaRegex.findAll(html).forEach { match ->
-            val rawUrl = match.value.replace("\/", "/")
+            val rawUrl = match.value.replace("\\/", "/")
             if (seenUrls.add(rawUrl)) {
                 found = true
-                val isHls = rawUrl.contains(".m3u8", ignoreCase = true)
-                callback.invoke(
-                    newExtractorLink(
-                        source = name,
-                        name = if (isHls) "$labelPrefix HLS" else "$labelPrefix MP4",
-                        url = rawUrl,
-                        type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = refererUrl
-                        this.quality = Qualities.Unknown.value
-                    }
-                )
+                val suffix = if (rawUrl.contains(".m3u8", ignoreCase = true)) "HLS" else "MP4"
+                emitStream(rawUrl, refererUrl, "$labelPrefix $suffix", callback)
             }
         }
 
-        // Packed JS (eval(function(p,a,c,k,e,d)...)) fallback
         Regex("""eval\(function\(p,a,c,k,e,[dr]\).*?\)\)""", RegexOption.DOT_MATCHES_ALL)
             .findAll(html)
             .forEach { packed ->
                 val unpacked = getAndUnpack(packed.value)
                 if (!unpacked.isNullOrBlank()) {
                     mediaRegex.findAll(unpacked).forEach { match ->
-                        val rawUrl = match.value.replace("\/", "/")
+                        val rawUrl = match.value.replace("\\/", "/")
                         if (seenUrls.add(rawUrl)) {
                             found = true
-                            val isHls = rawUrl.contains(".m3u8", ignoreCase = true)
-                            callback.invoke(
-                                newExtractorLink(
-                                    source = name,
-                                    name = if (isHls) "$labelPrefix Packed HLS" else "$labelPrefix Packed MP4",
-                                    url = rawUrl,
-                                    type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                                ) {
-                                    this.referer = refererUrl
-                                    this.quality = Qualities.Unknown.value
-                                }
-                            )
+                            val suffix = if (rawUrl.contains(".m3u8", ignoreCase = true)) "Packed HLS" else "Packed MP4"
+                            emitStream(rawUrl, refererUrl, "$labelPrefix $suffix", callback)
                         }
                     }
                 }
@@ -171,35 +169,22 @@ class MyDesiProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val headers = mapOf(
-            "Referer" to mainUrl,
-            "User-Agent" to "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-        )
+        val userAgent =
+            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        val headers = mapOf("Referer" to mainUrl, "User-Agent" to userAgent)
         val response = app.get(data, headers = headers)
         val document = response.document
+        val seenUrls = mutableSetOf<String>()
         var found = false
 
-        // 1. Direct HTML5 <video> / <source> tags
         document.select("video source, video[src]").forEach { el ->
             val src = fixUrlNull(el.attr("src"))
-            if (!src.isNullOrBlank()) {
+            if (!src.isNullOrBlank() && seenUrls.add(src)) {
                 found = true
-                val isHls = src.contains(".m3u8", ignoreCase = true)
-                callback.invoke(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name Direct",
-                        url = src,
-                        type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = data
-                        this.quality = Qualities.Unknown.value
-                    }
-                )
+                emitStream(src, data, "$name Direct", callback)
             }
         }
 
-        // 2. Embedded iframes (including tpead.net/e/... from .entry-content iframe)
         val iframeUrls = document.select(".entry-content iframe, iframe[src*='tpead.net']")
             .mapNotNull { iframe ->
                 fixUrlNull(iframe.attr("data-src").ifEmpty { iframe.attr("src") })
@@ -210,52 +195,35 @@ class MyDesiProvider : MainAPI() {
             val embedHeaders = mapOf(
                 "Referer" to data,
                 "Origin" to originOf(data),
-                "User-Agent" to headers["User-Agent"]!!
+                "User-Agent" to userAgent
             )
 
-            // Try built-in extractors first
             if (loadExtractor(iframeUrl, data, subtitleCallback, callback)) {
                 found = true
             }
 
-            // Fetch iframe HTML directly to catch m3u8 / mp4 / packed JS (e.g. tpead.net)
             try {
                 val embedRes = app.get(iframeUrl, headers = embedHeaders)
-                val embedHtml = embedRes.text
-                val embedDoc = embedRes.document
-
-                embedDoc.select("video source, video[src]").forEach { el ->
+                embedRes.document.select("video source, video[src]").forEach { el ->
                     val src = fixUrlNull(el.attr("src"))
-                    if (!src.isNullOrBlank()) {
+                    if (!src.isNullOrBlank() && seenUrls.add(src)) {
                         found = true
-                        val isHls = src.contains(".m3u8", ignoreCase = true)
-                        callback.invoke(
-                            newExtractorLink(
-                                source = name,
-                                name = "Tpead Direct",
-                                url = src,
-                                type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                            ) {
-                                this.referer = iframeUrl
-                                this.quality = Qualities.Unknown.value
-                            }
-                        )
+                        emitStream(src, iframeUrl, "Tpead Direct", callback)
                     }
                 }
-
-                if (extractStreamsFromHtml(embedHtml, iframeUrl, "Tpead", callback)) {
+                if (extractStreamsFromHtml(embedRes.text, iframeUrl, "Tpead", seenUrls, callback)) {
                     found = true
                 }
             } catch (_: Exception) {
-                // Ignore blocked/timeout embed requests if another source succeeds
+                // Ignore blocked or timed-out embeds if another source succeeds
             }
         }
 
-        // 3. Fallback: scan post HTML itself for any m3u8 / mp4 / packed streams
-        if (!found && extractStreamsFromHtml(response.text, data, name, callback)) {
+        if (!found && extractStreamsFromHtml(response.text, data, name, seenUrls, callback)) {
             found = true
         }
 
         return found
     }
 }
+
