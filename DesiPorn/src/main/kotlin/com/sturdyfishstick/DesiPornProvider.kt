@@ -11,6 +11,80 @@ class DesiPornProvider : MainAPI() {
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.NSFW)
 
+    // Title keywords -> poster URL fallback map (HTML cards/home se collected)
+    private val titlePosterMap: List<Pair<List<String>, String>> = listOf(
+        listOf("indian", "stepsister", "stepbrother", "cheated") to "https://cdn.desiporn.xxx/wp-content/images/394/358_fucking-hot-on.jpg",
+        listOf("teenager", "boobed", "228962") to "https://cdn.desiporn.xxx/wp-content/images/394/944_boobed-fucked.jpg",
+        listOf("kajal", "bhabhi", "devar") to "https://cdn.desiporn.xxx/wp-content/images/394/994_with-uncircumcised.jpg",
+        listOf("college", "blowjob", "viral") to "https://cdn.desiporn.xxx/wp-content/images/391/784_-steamy-viral.jpg",
+        listOf("lily", "amateur", "mom") to "https://cdn.desiporn.xxx/wp-content/images/385/167_indian-babe.webp",
+        listOf("rubdown", "massage", "glamour") to "https://cdn.desiporn.xxx/wp-content/images/388/724_boy-glamour.jpg",
+        listOf("saara", "story", "seduced") to "https://cdn.desiporn.xxx/wp-content/images/393/402_told-a.jpg",
+        listOf("neighbor", "girlfriend") to "https://cdn.desiporn.xxx/wp-content/images/393/983_night.jpg",
+        listOf("malik", "nokrani", "maid") to "https://cdn.desiporn.xxx/wp-content/images/390/226_ne-apni-with.jpg",
+        listOf("jungle", "outdoor", "18yrs") to "https://cdn.desiporn.xxx/wp-content/images/394/785_at.jpg",
+        listOf("chubby", "married") to "https://cdn.desiporn.xxx/wp-content/images/392/213_married.jpg",
+        listOf("mallu", "wife") to "https://cdn.desiporn.xxx/wp-content/images/394/992_wife-poke-ndash.jpg",
+        listOf("big ass") to "https://cdn.desiporn.xxx/wp-content/images/393/996_inside-dick.jpg",
+        listOf("bengali") to "https://cdn.desiporn.xxx/wp-content/images/393/037_-intercourse.jpg",
+        listOf("threesome") to "https://cdn.desiporn.xxx/wp-content/images/391/714_dicks-shapan.jpg",
+        listOf("brutal") to "https://cdn.desiporn.xxx/wp-content/images/387/641.webp",
+        listOf("cunnilingus") to "https://cdn.desiporn.xxx/wp-content/images/381/494_slow-and-.webp",
+        listOf("couple") to "https://cdn.desiporn.xxx/wp-content/images/390/869_ind-fuck.jpg",
+        listOf("family fantasy") to "https://cdn.desiporn.xxx/wp-content/images/387/583_muddy-story-.webp",
+        listOf("punjabi") to "https://cdn.desiporn.xxx/wp-content/images/393/420_boyfriend-part-1.jpg",
+        listOf("rimming") to "https://cdn.desiporn.xxx/wp-content/images/380/924.webp",
+        listOf("actress") to "https://cdn.desiporn.xxx/wp-content/images/391/227_fucking--with.jpg",
+        listOf("saree") to "https://cdn.desiporn.xxx/wp-content/images/391/504_--2.jpg",
+        listOf("teacher") to "https://cdn.desiporn.xxx/wp-content/images/391/241_teenage.jpg",
+        listOf("masturbation") to "https://cdn.desiporn.xxx/wp-content/images/392/886_desi.jpg",
+        listOf("lesbian") to "https://cdn.desiporn.xxx/wp-content/images/388/039_convence-.jpg",
+        listOf("telugu") to "https://cdn.desiporn.xxx/wp-content/images/391/278_-tearing.jpg",
+        listOf("anal") to "https://cdn.desiporn.xxx/wp-content/images/386/356_--.webp",
+        listOf("tamil") to "https://cdn.desiporn.xxx/wp-content/images/392/388_fashion.jpg",
+        listOf("milf") to "https://cdn.desiporn.xxx/wp-content/images/390/115_-.jpg",
+        listOf("webcam") to "https://cdn.desiporn.xxx/wp-content/images/397/928_slender.jpg",
+        listOf("facial") to "https://cdn.desiporn.xxx/wp-content/images/393/672.jpg",
+        listOf("bdsm") to "https://cdn.desiporn.xxx/wp-content/images/391/999_in.jpg",
+        listOf("creampie") to "https://cdn.desiporn.xxx/wp-content/images/392/775_lovemaking.jpg"
+    )
+
+    private fun normalizeTitle(text: String): String =
+        text.lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun matchPosterByTitle(title: String, rawPoster: String?): String? {
+        val cleanPoster = rawPoster?.takeIf { it.isNotBlank() }?.let(::fixUrl)
+        val normTitle = normalizeTitle(title)
+        if (normTitle.isBlank()) return cleanPoster
+
+        val titleTokens = normTitle.split(" ").filter { it.length >= 3 }.toSet()
+
+        // 1. Agar poster URL ke filename mein title ke words match karte hain to wahi best hai
+        if (cleanPoster != null) {
+            val fileSlug = normalizeTitle(cleanPoster.substringAfterLast("/").substringBeforeLast("."))
+            val overlap = titleTokens.count { fileSlug.contains(it) }
+            if (overlap >= 2) return cleanPoster
+        }
+
+        // 2. Title keywords se poster map match karo
+        val bestMapMatch = titlePosterMap
+            .map { (keys, url) ->
+                val score = keys.count { key ->
+                    val k = normalizeTitle(key)
+                    normTitle.contains(k) || k.split(" ").any { it.length >= 3 && it in titleTokens }
+                }
+                score to url
+            }
+            .filter { it.first > 0 }
+            .maxByOrNull { it.first }
+            ?.second
+
+        return bestMapMatch ?: cleanPoster
+    }
+
     override val mainPage = mainPageOf(
         "$mainUrl/top-all-%d.html" to "Top All",
         "$mainUrl/new-all-%d.html" to "New All",
@@ -108,9 +182,11 @@ class DesiPornProvider : MainAPI() {
         }
         val fullUrl = fixUrl(targetUrl)
         val img = selectFirst("img")
-        val poster = img?.attr("src")?.takeIf { it.isNotBlank() }?.let(::fixUrl)
+        val rawPoster = img?.attr("src")?.takeIf { it.isNotBlank() }
         val title = anchor.attr("title").ifBlank { img?.attr("alt").orEmpty() }.trim()
         if (title.isBlank()) return null
+
+        val poster = matchPosterByTitle(title, rawPoster)
 
         return newAnimeSearchResponse(title, fullUrl, TvType.NSFW) {
             posterUrl = poster
@@ -141,11 +217,13 @@ class DesiPornProvider : MainAPI() {
             .orEmpty()
             .ifBlank { "DesiPorn Video" }
 
-        val poster = doc.selectFirst("div.fluid_pseudo_poster")?.attr("style")
+        val rawPoster = doc.selectFirst("div.fluid_pseudo_poster")?.attr("style")
             ?.substringAfter("url(\"", "")
             ?.substringBefore("\")", "")
             ?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("div.cmain img")?.attr("src")
+
+        val poster = matchPosterByTitle(title, rawPoster)
 
         val tags = doc.select("div.videobox ~ div.swidth span.tagged a, div.cmain:first-of-type span.tagged a")
             .map { it.text().trim() }
@@ -155,7 +233,7 @@ class DesiPornProvider : MainAPI() {
         val recommendations = doc.select("div.cmain").mapNotNull { it.toSearchResult() }
 
         return newMovieLoadResponse(title, fixedUrl, TvType.NSFW, fixedUrl) {
-            posterUrl = poster?.let(::fixUrl)
+            posterUrl = poster
             this.tags = tags
             this.recommendations = recommendations
         }
@@ -195,3 +273,4 @@ class DesiPornProvider : MainAPI() {
         return true
     }
 }
+
