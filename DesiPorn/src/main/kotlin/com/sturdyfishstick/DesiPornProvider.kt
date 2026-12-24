@@ -2,6 +2,7 @@ package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class DesiPornProvider : MainAPI() {
@@ -11,79 +12,10 @@ class DesiPornProvider : MainAPI() {
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.NSFW)
 
-    // Title keywords -> poster URL fallback map (HTML cards/home se collected)
-    private val titlePosterMap: List<Pair<List<String>, String>> = listOf(
-        listOf("indian", "stepsister", "stepbrother", "cheated") to "https://cdn.desiporn.xxx/wp-content/images/394/358_fucking-hot-on.jpg",
-        listOf("teenager", "boobed", "228962") to "https://cdn.desiporn.xxx/wp-content/images/394/944_boobed-fucked.jpg",
-        listOf("kajal", "bhabhi", "devar") to "https://cdn.desiporn.xxx/wp-content/images/394/994_with-uncircumcised.jpg",
-        listOf("college", "blowjob", "viral") to "https://cdn.desiporn.xxx/wp-content/images/391/784_-steamy-viral.jpg",
-        listOf("lily", "amateur", "mom") to "https://cdn.desiporn.xxx/wp-content/images/385/167_indian-babe.webp",
-        listOf("rubdown", "massage", "glamour") to "https://cdn.desiporn.xxx/wp-content/images/388/724_boy-glamour.jpg",
-        listOf("saara", "story", "seduced") to "https://cdn.desiporn.xxx/wp-content/images/393/402_told-a.jpg",
-        listOf("neighbor", "girlfriend") to "https://cdn.desiporn.xxx/wp-content/images/393/983_night.jpg",
-        listOf("malik", "nokrani", "maid") to "https://cdn.desiporn.xxx/wp-content/images/390/226_ne-apni-with.jpg",
-        listOf("jungle", "outdoor", "18yrs") to "https://cdn.desiporn.xxx/wp-content/images/394/785_at.jpg",
-        listOf("chubby", "married") to "https://cdn.desiporn.xxx/wp-content/images/392/213_married.jpg",
-        listOf("mallu", "wife") to "https://cdn.desiporn.xxx/wp-content/images/394/992_wife-poke-ndash.jpg",
-        listOf("big ass") to "https://cdn.desiporn.xxx/wp-content/images/393/996_inside-dick.jpg",
-        listOf("bengali") to "https://cdn.desiporn.xxx/wp-content/images/393/037_-intercourse.jpg",
-        listOf("threesome") to "https://cdn.desiporn.xxx/wp-content/images/391/714_dicks-shapan.jpg",
-        listOf("brutal") to "https://cdn.desiporn.xxx/wp-content/images/387/641.webp",
-        listOf("cunnilingus") to "https://cdn.desiporn.xxx/wp-content/images/381/494_slow-and-.webp",
-        listOf("couple") to "https://cdn.desiporn.xxx/wp-content/images/390/869_ind-fuck.jpg",
-        listOf("family fantasy") to "https://cdn.desiporn.xxx/wp-content/images/387/583_muddy-story-.webp",
-        listOf("punjabi") to "https://cdn.desiporn.xxx/wp-content/images/393/420_boyfriend-part-1.jpg",
-        listOf("rimming") to "https://cdn.desiporn.xxx/wp-content/images/380/924.webp",
-        listOf("actress") to "https://cdn.desiporn.xxx/wp-content/images/391/227_fucking--with.jpg",
-        listOf("saree") to "https://cdn.desiporn.xxx/wp-content/images/391/504_--2.jpg",
-        listOf("teacher") to "https://cdn.desiporn.xxx/wp-content/images/391/241_teenage.jpg",
-        listOf("masturbation") to "https://cdn.desiporn.xxx/wp-content/images/392/886_desi.jpg",
-        listOf("lesbian") to "https://cdn.desiporn.xxx/wp-content/images/388/039_convence-.jpg",
-        listOf("telugu") to "https://cdn.desiporn.xxx/wp-content/images/391/278_-tearing.jpg",
-        listOf("anal") to "https://cdn.desiporn.xxx/wp-content/images/386/356_--.webp",
-        listOf("tamil") to "https://cdn.desiporn.xxx/wp-content/images/392/388_fashion.jpg",
-        listOf("milf") to "https://cdn.desiporn.xxx/wp-content/images/390/115_-.jpg",
-        listOf("webcam") to "https://cdn.desiporn.xxx/wp-content/images/397/928_slender.jpg",
-        listOf("facial") to "https://cdn.desiporn.xxx/wp-content/images/393/672.jpg",
-        listOf("bdsm") to "https://cdn.desiporn.xxx/wp-content/images/391/999_in.jpg",
-        listOf("creampie") to "https://cdn.desiporn.xxx/wp-content/images/392/775_lovemaking.jpg"
+    private val stopWords = setOf(
+        "desi", "indian", "xxx", "porn", "video", "videos", "sex", "hd",
+        "with", "and", "the", "for", "from", "part", "official", "vid", "by"
     )
-
-    private fun normalizeTitle(text: String): String =
-        text.lowercase()
-            .replace(Regex("[^a-z0-9\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
-    private fun matchPosterByTitle(title: String, rawPoster: String?): String? {
-        val cleanPoster = rawPoster?.takeIf { it.isNotBlank() }?.let(::fixUrl)
-        val normTitle = normalizeTitle(title)
-        if (normTitle.isBlank()) return cleanPoster
-
-        val titleTokens = normTitle.split(" ").filter { it.length >= 3 }.toSet()
-
-        // 1. Agar poster URL ke filename mein title ke words match karte hain to wahi best hai
-        if (cleanPoster != null) {
-            val fileSlug = normalizeTitle(cleanPoster.substringAfterLast("/").substringBeforeLast("."))
-            val overlap = titleTokens.count { fileSlug.contains(it) }
-            if (overlap >= 2) return cleanPoster
-        }
-
-        // 2. Title keywords se poster map match karo
-        val bestMapMatch = titlePosterMap
-            .map { (keys, url) ->
-                val score = keys.count { key ->
-                    val k = normalizeTitle(key)
-                    normTitle.contains(k) || k.split(" ").any { it.length >= 3 && it in titleTokens }
-                }
-                score to url
-            }
-            .filter { it.first > 0 }
-            .maxByOrNull { it.first }
-            ?.second
-
-        return bestMapMatch ?: cleanPoster
-    }
 
     override val mainPage = mainPageOf(
         "$mainUrl/top-all-%d.html" to "Top All",
@@ -172,7 +104,96 @@ class DesiPornProvider : MainAPI() {
         "$mainUrl/wife-page-%d.html" to "Wife"
     )
 
-    private fun Element.toSearchResult(): AnimeSearchResponse? {
+    private data class PosterEntry(
+        val title: String,
+        val normTitle: String,
+        val tokens: Set<String>,
+        val itemId: String?,
+        val posterUrl: String
+    )
+
+    private fun normalizeTitle(text: String): String =
+        text.lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun extractTokens(title: String): Set<String> =
+        normalizeTitle(title)
+            .split(" ")
+            .filter { it.length >= 3 && it !in stopWords }
+            .toSet()
+
+    private fun extractItemId(urlOrTitle: String): String? =
+        Regex("(?:item/|link/|#)([0-9]{5,})").find(urlOrTitle)?.groupValues?.get(1)
+
+    private fun buildPosterIndex(doc: Document): List<PosterEntry> {
+        return doc.select("div.cmain").mapNotNull { card ->
+            val anchor = card.selectFirst("a[href*='/item/'], a[href*='/link/']") ?: return@mapNotNull null
+            val img = card.selectFirst("img")
+            val rawPoster = img?.attr("src")?.takeIf { it.isNotBlank() }?.let(::fixUrl) ?: return@mapNotNull null
+            val title = anchor.attr("title").ifBlank { img?.attr("alt").orEmpty() }.trim()
+            if (title.isBlank()) return@mapNotNull null
+
+            val rawHref = anchor.attr("href").trim()
+            val targetUrl = if (rawHref.contains("url=")) {
+                rawHref.substringAfter("url=").substringBefore("&")
+            } else {
+                rawHref
+            }
+
+            PosterEntry(
+                title = title,
+                normTitle = normalizeTitle(title),
+                tokens = extractTokens(title),
+                itemId = extractItemId(targetUrl),
+                posterUrl = rawPoster
+            )
+        }
+    }
+
+    private fun matchPosterByTitle(
+        title: String,
+        targetUrl: String,
+        fallbackPoster: String?,
+        index: List<PosterEntry>
+    ): String? {
+        val cleanFallback = fallbackPoster?.takeIf { it.isNotBlank() }?.let(::fixUrl)
+        val normTarget = normalizeTitle(title)
+        val targetId = extractItemId(targetUrl) ?: extractItemId(title)
+
+        // 1. Exact ID match
+        if (targetId != null) {
+            index.firstOrNull { it.itemId == targetId }?.let { return it.posterUrl }
+        }
+
+        // 2. Exact normalized title match
+        if (normTarget.isNotBlank()) {
+            index.firstOrNull { it.normTitle == normTarget }?.let { return it.posterUrl }
+        }
+
+        // 3. Token overlap scoring (strict: kam se kam 2 meaningful words match hon)
+        val targetTokens = extractTokens(title)
+        if (targetTokens.isNotEmpty() && index.isNotEmpty()) {
+            val best = index
+                .map { entry ->
+                    val overlap = entry.tokens.intersect(targetTokens).size
+                    val score = if (entry.tokens.isEmpty()) 0.0 else {
+                        overlap.toDouble() / maxOf(entry.tokens.size, targetTokens.size)
+                    }
+                    Triple(overlap, score, entry.posterUrl)
+                }
+                .filter { it.first >= 2 }
+                .maxWithOrNull(compareBy<Triple<Int, Double, String>> { it.first }.thenBy { it.second })
+
+            if (best != null) return best.third
+        }
+
+        // 4. Apna card/page poster hi rakho
+        return cleanFallback
+    }
+
+    private fun Element.toSearchResult(index: List<PosterEntry>): AnimeSearchResponse? {
         val anchor = selectFirst("a[href*='/item/'], a[href*='/link/']") ?: return null
         val rawHref = anchor.attr("href").trim()
         val targetUrl = if (rawHref.contains("url=")) {
@@ -186,7 +207,7 @@ class DesiPornProvider : MainAPI() {
         val title = anchor.attr("title").ifBlank { img?.attr("alt").orEmpty() }.trim()
         if (title.isBlank()) return null
 
-        val poster = matchPosterByTitle(title, rawPoster)
+        val poster = matchPosterByTitle(title, fullUrl, rawPoster, index)
 
         return newAnimeSearchResponse(title, fullUrl, TvType.NSFW) {
             posterUrl = poster
@@ -196,7 +217,8 @@ class DesiPornProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = request.data.format(page)
         val doc = app.get(url, referer = mainUrl).document
-        val items = doc.select("div.cmain").mapNotNull { it.toSearchResult() }
+        val posterIndex = buildPosterIndex(doc)
+        val items = doc.select("div.cmain").mapNotNull { it.toSearchResult(posterIndex) }
         val hasNext = doc.selectFirst("a[href*='-page-${page + 1}.html'], a[href*='-${page + 1}.html']") != null
         return newHomePageResponse(request.name, items, hasNext)
     }
@@ -204,18 +226,21 @@ class DesiPornProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val searchUrl = "$mainUrl/?search=${query.trim().replace(" ", "+")}"
         val doc = app.get(searchUrl, referer = mainUrl).document
-        return doc.select("div.cmain").mapNotNull { it.toSearchResult() }
+        val posterIndex = buildPosterIndex(doc)
+        return doc.select("div.cmain").mapNotNull { it.toSearchResult(posterIndex) }
     }
 
     override suspend fun load(url: String): LoadResponse {
         val fixedUrl = fixUrl(url)
         val doc = app.get(fixedUrl, referer = mainUrl).document
-        val title = doc.selectFirst("title")?.text()
+        val posterIndex = buildPosterIndex(doc)
+
+        val rawTitle = doc.selectFirst("title")?.text()
             ?.substringBefore(" - desi porn")
-            ?.replace(Regex("#\\d+$"), "")
             ?.trim()
             .orEmpty()
-            .ifBlank { "DesiPorn Video" }
+
+        val title = rawTitle.replace(Regex("#\\d+$"), "").trim().ifBlank { "DesiPorn Video" }
 
         val rawPoster = doc.selectFirst("div.fluid_pseudo_poster")?.attr("style")
             ?.substringAfter("url(\"", "")
@@ -223,14 +248,14 @@ class DesiPornProvider : MainAPI() {
             ?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("div.cmain img")?.attr("src")
 
-        val poster = matchPosterByTitle(title, rawPoster)
+        val poster = matchPosterByTitle(rawTitle.ifBlank { title }, fixedUrl, rawPoster, posterIndex)
 
         val tags = doc.select("div.videobox ~ div.swidth span.tagged a, div.cmain:first-of-type span.tagged a")
             .map { it.text().trim() }
             .filter { it.isNotBlank() }
             .distinct()
 
-        val recommendations = doc.select("div.cmain").mapNotNull { it.toSearchResult() }
+        val recommendations = doc.select("div.cmain").mapNotNull { it.toSearchResult(posterIndex) }
 
         return newMovieLoadResponse(title, fixedUrl, TvType.NSFW, fixedUrl) {
             posterUrl = poster
