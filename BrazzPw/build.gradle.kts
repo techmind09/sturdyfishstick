@@ -1,4 +1,4 @@
-version 3
+version 10
 cloudstream {
     description = "BrazzPW - Watch Porn Movies with original high speed servers"
     authors = listOf("sturdyfishstick")
