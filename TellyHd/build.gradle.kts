@@ -1,4 +1,4 @@
-version = 2
+version = 10
 cloudstream {
     description = "TellyHD - Multiple Languages Indian Hot Hindi Web Series & Movies"
     authors = listOf("sturdyfishstick")
@@ -17,7 +17,7 @@ cloudstream {
     // You can find a list of available types here:
     // https://recloudstream.github.io/cloudstream/html/app/com.lagradost.cloudstream3/-tv-type/index.html
     tvTypes = listOf(
-        "Movies"
+        "NSFW"
     )
     language = "hi"
 
