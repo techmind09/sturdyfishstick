@@ -1,4 +1,4 @@
-version = 2
+version = 10
 cloudstream {
     description = "HiWebXSeries - Indian Hot Hindi Web Series"
     authors = listOf("sturdyfishstick")
