@@ -7,5 +7,5 @@ cloudstream {
     authors = listOf("sturdyfishstick")
     status = 1
     tvTypes = listOf("NSFW")
-    iconUrl = "https://desimaal.live/"
+    iconUrl = "https://www.fapnado.com/icon-512x512.png"
 }
