@@ -1,15 +1,11 @@
-version = 10
+import org.jetbrains.kotlin.konan.properties.Properties
+version = 6
 
 cloudstream {
-    description = "DesiPorn  -Watch Porn Movies with original high speed servers"
+    language = "hi"
+    description = "Desi Viral Indian Content Provider"
     authors = listOf("sturdyfishstick")
     status = 1
-    tvTypes = listOf("Movie")
-    language = "en"
-}
-
-android {
-    defaultConfig {
-        minSdk = 21
-    }
+    tvTypes = listOf("NSFW")
+    iconUrl = "https://www.desiporn.xxx/wp-content/images/xxx.png"
 }
