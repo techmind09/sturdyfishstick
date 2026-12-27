@@ -1,4 +1,4 @@
-version = 2
+version = 10
 cloudstream {
     description = "Aagmaal - Indian Hot Hindi Web Series"
     authors = listOf("sturdyfishstick")
