@@ -1,4 +1,4 @@
-version 3
+version 9
 cloudstream {
     description = "Sosalkino - Watch Porn Movies with original high speed servers"
     authors = listOf("sturdyfishstick")
@@ -21,7 +21,7 @@ cloudstream {
     )
     language = "en"
 
-    iconUrl = "https://m1.sosalkino.app"
+    iconUrl = "https://m1.sosalkino.fit/static/images/exclusive.png"
 }
 
 android {
