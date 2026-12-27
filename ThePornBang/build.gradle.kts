@@ -1,6 +1,6 @@
 version 13
 cloudstream {
-    description = "BrazzPW - Watch Porn Movies with original high speed servers"
+    description = "ThePornBang - Watch Porn Movies with original high speed servers"
     authors = listOf("sturdyfishstick")
     requiresResources = false
 
