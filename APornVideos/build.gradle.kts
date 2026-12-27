@@ -1,15 +1,11 @@
-version = 10
+import org.jetbrains.kotlin.konan.properties.Properties
+version = 5
 
 cloudstream {
-    description = "APornVideos - Watch Porn Movies with original high speed servers"
+    language = "hi"
+    description = "Desi Viral Indian Content Provider"
     authors = listOf("sturdyfishstick")
     status = 1
     tvTypes = listOf("NSFW")
-    language = "en"
-}
-
-android {
-    defaultConfig {
-        minSdk = 21
-    }
+    iconUrl = "https://www.apornvideo.com/icon?020aef5fb5c2592b"
 }
