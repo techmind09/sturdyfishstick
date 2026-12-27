@@ -1,18 +1,11 @@
-version = 4
+import org.jetbrains.kotlin.konan.properties.Properties
+version = 5
 
 cloudstream {
-    authors     = listOf("sturdyfishstick")
-    language    = "hi"
-    description = "18+ webseries clips"
-
-    /**
-     * Status int as the following:
-     * 0: Down
-     * 1: Ok
-     * 2: Slow
-     * 3: Beta only
-    **/
-    status  = 1 // will be 3 if unspecified
+    language = "hi"
+    description = "Desi Viral Indian Content Provider"
+    authors = listOf("sturdyfishstick")
+    status = 1
     tvTypes = listOf("NSFW")
-    iconUrl = "https://shorts.desisins.com/wp-content/uploads/2023/04/cropped-favicon-2-32x32.png"
+    iconUrl = "https://www.mydesi98.com/wp-content/uploads/2026/09/mydesi-icon.png"
 }
