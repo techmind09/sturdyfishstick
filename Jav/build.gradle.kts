@@ -21,8 +21,7 @@ cloudstream {
     )
     language = "en"
 
-    iconUrl = "https://javsubbed.net/wp-content/uploads/2020/02/favico.png
-"
+    iconUrl = "https://javsubbed.net/wp-content/uploads/2020/02/favico.png"
 }
 
 android {
