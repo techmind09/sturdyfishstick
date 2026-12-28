@@ -2,9 +2,10 @@ package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
-import java.net.URLDecoder
-import java.net.URLEncoder
+import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
 
 class MlbdProvider : MainAPI() {
     override var mainUrl = "https://mlhbd.xyz"
@@ -109,12 +110,9 @@ class MlbdProvider : MainAPI() {
             }
         }.takeIf { it.isNotBlank() }
 
-        val isSeries = title.contains(Regex("""\bS\d{1,2}\b|Season|Episode|EP\d+""", RegexOption.IGNORE_CASE)) ||
-            doc.selectFirst("div#seasons, ul.episodios") != null
-
         val watchIframeSrc = doc.selectFirst("div.dldokan-player-frame iframe")?.let {
             it.attr("data-src").ifBlank { it.attr("src") }
-        }?.let { fixUrl(it) }
+        }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
 
         val dooplayDownloadLinks = doc.select("div#download a[href]").mapNotNull { anchor ->
             val href = anchor.attr("href").trim()
@@ -151,23 +149,49 @@ class MlbdProvider : MainAPI() {
 
         val downloadLinks = (dooplayDownloadLinks + filmsooDownloadLinks).distinctBy { it.second }
 
-        val payload = PayloadData(
+        val payloadData = PayloadData(
             watchUrl = watchIframeSrc,
             downloadLinks = downloadLinks
-        )
-        val payloadData = payload.encode()
+        ).encode()
 
         val recommendations = doc.select("div.srelacionados article a").mapNotNull { a ->
             val img = a.selectFirst("img")
             val recTitle = img?.attr("alt")?.trim() ?: return@mapNotNull null
             val recPoster = img.attr("data-src").ifBlank { img.attr("src") }
-            newMovieSearchResponse(recTitle, fixUrl(a.attr("href")), TvType.Movie) {
+            val href = a.attr("href").trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            newMovieSearchResponse(recTitle, fixUrl(href), TvType.Movie) {
                 posterUrl = recPoster.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
             }
         }
 
-        return if (isSeries) {
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries, emptyList()) {
+        val episodes = doc.select("div#seasons ul.episodios li").mapIndexedNotNull { index, li ->
+            val epAnchor = li.selectFirst("div.episodiotitle a[href], a[href]") ?: return@mapIndexedNotNull null
+            val epHref = epAnchor.attr("href").trim().takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+            val epTitle = epAnchor.text().trim().ifBlank { "Episode ${index + 1}" }
+            val seasonNum = li.closest("div.se-c")?.selectFirst("div.se-q span.se-t")?.text()
+                ?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() } ?: 1
+            val epNum = li.selectFirst("div.numerando")?.text()
+                ?.let { Regex("""(\d+)\s*$""").find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() }
+                ?: (index + 1)
+            val epPoster = li.selectFirst("div.imagen img")?.let { img ->
+                img.attr("data-src").ifBlank { img.attr("src") }
+            }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+
+            val epPayload = PayloadData(watchUrl = fixUrl(epHref), downloadLinks = downloadLinks).encode()
+            newEpisode(epPayload) {
+                name = epTitle
+                season = seasonNum
+                episode = epNum
+                posterUrl = epPoster
+            }
+        }
+
+        val isSeries = episodes.isNotEmpty() ||
+            title.contains(Regex("""\bS\d{1,2}\b|Season|Episode|EP\d+""", RegexOption.IGNORE_CASE)) ||
+            doc.selectFirst("div#seasons, ul.episodios") != null
+
+        return if (isSeries && episodes.isNotEmpty()) {
+            newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
                 posterUrl = poster?.let { fixUrl(it) }
                 this.year = year
                 this.plot = plot
@@ -196,19 +220,17 @@ class MlbdProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var emitted = false
-
         val payload = PayloadData.decode(data)
 
         if (payload != null) {
             payload.watchUrl?.let { watchUrl ->
-                if (extractFromWatchUrl(watchUrl, callback)) emitted = true
+                if (extractFromWatchUrl(watchUrl, subtitleCallback, callback)) emitted = true
             }
-
             payload.downloadLinks.forEach { (label, link) ->
-                if (extractFromDownloadLink(label, link, callback)) emitted = true
+                if (extractFromDownloadLink(label, link, subtitleCallback, callback)) emitted = true
             }
         } else if (data.isNotBlank()) {
-            if (extractFromWatchUrl(data, callback)) emitted = true
+            if (extractFromWatchUrl(data, subtitleCallback, callback)) emitted = true
         }
 
         return emitted
@@ -216,11 +238,17 @@ class MlbdProvider : MainAPI() {
 
     private suspend fun extractFromWatchUrl(
         watchUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var found = false
-        val res = app.get(watchUrl, referer = "$mainUrl/")
+        val res = runCatching { app.get(watchUrl, referer = "$mainUrl/") }.getOrNull() ?: return false
         val html = res.text
+
+        Extractor.extractAny(watchUrl, "$mainUrl/", {
+            found = true
+            callback(it)
+        }, subtitleCallback)
 
         Regex("""https?://[^\s"'<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
             .findAll(html)
@@ -229,24 +257,21 @@ class MlbdProvider : MainAPI() {
             .forEach { streamUrl ->
                 found = true
                 val quality = if (streamUrl.contains(".m3u8", true)) Qualities.Unknown.value else Qualities.P720.value
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name Stream",
-                        url = streamUrl,
-                        type = if (streamUrl.contains(".m3u8", true)) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = watchUrl
-                        this.quality = quality
-                    }
+                Extractor.emitLink(
+                    callback = callback,
+                    name = "$name Stream",
+                    url = streamUrl,
+                    referer = watchUrl,
+                    quality = quality,
+                    isM3u8 = streamUrl.contains(".m3u8", true)
                 )
             }
 
         res.document.select("iframe[src], source[src], video[src]").forEach { el ->
-            val src = fixUrl(el.attr("src"))
-            if (src.isNotBlank() && src != watchUrl) {
-                found = true
-                loadExtractor(src, watchUrl, {}, callback)
+            val src = el.attr("src").trim().takeIf { it.isNotBlank() }?.let { fixUrl(it) } ?: return@forEach
+            if (src != watchUrl) {
+                val ok = runCatching { loadExtractor(src, watchUrl, subtitleCallback, callback) }.getOrDefault(false)
+                if (ok) found = true
             }
         }
 
@@ -256,13 +281,16 @@ class MlbdProvider : MainAPI() {
     private suspend fun extractFromDownloadLink(
         label: String,
         link: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val isRedirector = link.contains("/links/") || link.contains("mlhbd.sbs/d/")
         val resolvedUrl = if (isRedirector) {
             val doc = runCatching { app.get(link, referer = "$mainUrl/").document }.getOrNull()
-            doc?.selectFirst("a[href*='drive'], a[href*='gofile'], a[href*='pixeldrain'], a[href*='mega'], a[href*='mediafire'], a[href*='1fichier'], a[href*='streamtape'], a[href*='dood'], a[href*='filemoon'], a[href*='mixdrop'], a[href*='vidoza'], a[href*='.mp4'], a[href*='.mkv']")
+            doc?.selectFirst("a[href*='drive'], a[href*='gofile'], a[href*='pixeldrain'], a[href*='mega'], a[href*='mediafire'], a[href*='1fichier'], a[href*='streamtape'], a[href*='dood'], a[href*='filemoon'], a[href*='mixdrop'], a[href*='vidoza'], a[href*='buzzheavier'], a[href*='vikingfile'], a[href*='xcloud'], a[href*='dldokan'], a[href*='.mp4'], a[href*='.mkv']")
                 ?.attr("href")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
                 ?.let { fixUrl(it) }
                 ?: link
         } else {
@@ -278,36 +306,25 @@ class MlbdProvider : MainAPI() {
         }
 
         if (resolvedUrl.matches(Regex(""".*\.(mp4|mkv|webm|avi)(\?.*)?$""", RegexOption.IGNORE_CASE))) {
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name - $label",
-                    url = resolvedUrl,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = link
-                    this.quality = quality
-                }
-            )
+            Extractor.emitLink(callback, "$name - $label", resolvedUrl, link, quality)
             return true
         }
 
+        var customEmitted = false
+        runCatching {
+            Extractor.extractAny(resolvedUrl, link, {
+                customEmitted = true
+                callback(it)
+            }, subtitleCallback)
+        }
+        if (customEmitted) return true
+
         val extracted = runCatching {
-            loadExtractor(resolvedUrl, link, {}, callback)
+            loadExtractor(resolvedUrl, link, subtitleCallback, callback)
         }.getOrDefault(false)
 
         if (!extracted) {
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name - $label",
-                    url = resolvedUrl,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = mainUrl
-                    this.quality = quality
-                }
-            )
+            Extractor.emitLink(callback, "$name - $label", resolvedUrl, mainUrl, quality)
         }
 
         return true
@@ -315,8 +332,7 @@ class MlbdProvider : MainAPI() {
 
     private fun Element.toSearchResult(): SearchResponse? {
         val anchor = selectFirst("div.poster a[href], div.image a[href], h3 a[href], a[href]") ?: return null
-        val href = fixUrl(anchor.attr("href"))
-        if (href.isBlank()) return null
+        val href = anchor.attr("href").trim().takeIf { it.isNotBlank() }?.let { fixUrl(it) } ?: return null
 
         val img = selectFirst("img")
         val title = selectFirst("div.data h3 a, h3.title, div.data h3, img")?.let { el ->
@@ -349,28 +365,33 @@ class MlbdProvider : MainAPI() {
         val downloadLinks: List<Pair<String, String>> = emptyList()
     ) {
         fun encode(): String {
-            val w = URLEncoder.encode(watchUrl.orEmpty(), "UTF-8")
-            val links = downloadLinks.joinToString(";") { (label, href) ->
-                "${URLEncoder.encode(label, "UTF-8")}|${URLEncoder.encode(href, "UTF-8")}"
+            val obj = JSONObject()
+            if (!watchUrl.isNullOrBlank()) obj.put("w", watchUrl)
+            val arr = JSONArray()
+            downloadLinks.forEach { (label, href) ->
+                arr.put(JSONArray().put(label).put(href))
             }
-            return "MLHBD_PAYLOAD::$w::$links"
+            obj.put("l", arr)
+            return "MLHBD_JSON::${obj}"
         }
 
         companion object {
             fun decode(raw: String): PayloadData? {
-                if (!raw.startsWith("MLHBD_PAYLOAD::")) return null
-                val parts = raw.removePrefix("MLHBD_PAYLOAD::").split("::", limit = 2)
-                val watch = parts.getOrNull(0)?.takeIf { it.isNotBlank() }
-                    ?.let { URLDecoder.decode(it, "UTF-8") }
-                val links = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
-                    ?.split(";")
-                    ?.mapNotNull { entry ->
-                        val pair = entry.split("|", limit = 2)
-                        val label = pair.getOrNull(0)?.let { URLDecoder.decode(it, "UTF-8") }
-                        val href = pair.getOrNull(1)?.let { URLDecoder.decode(it, "UTF-8") }
-                        if (label != null && href != null) label to href else null
-                    }.orEmpty()
-                return PayloadData(watch, links)
+                if (!raw.startsWith("MLHBD_JSON::")) return null
+                return runCatching {
+                    val obj = JSONObject(raw.removePrefix("MLHBD_JSON::"))
+                    val watch = obj.optString("w").takeIf { it.isNotBlank() }
+                    val arr = obj.optJSONArray("l") ?: JSONArray()
+                    val links = buildList {
+                        for (i in 0 until arr.length()) {
+                            val pair = arr.optJSONArray(i) ?: continue
+                            val label = pair.optString(0)
+                            val href = pair.optString(1)
+                            if (label.isNotBlank() && href.isNotBlank()) add(label to href)
+                        }
+                    }
+                    PayloadData(watch, links)
+                }.getOrNull()
             }
         }
     }
