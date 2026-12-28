@@ -29,16 +29,7 @@ class HstreamProvider : MainAPI() {
         "tab:tabs-most-likes" to "Most Likes",
         "tab:tabs-popular-weekly" to "Popular Weekly",
         "tab:tabs-popular-monthly" to "Popular Monthly",
-        "section:random" to "Random",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=uncensored" to "Uncensored",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=4k-48fps" to "4K 48FPS",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=milf" to "Milf",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=maid" to "Maid",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=succubus" to "Succubus",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=elf" to "Elf",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=big-boobs" to "Big Boobs",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=bdsm" to "BDSM",
-        "$mainUrl/search?order=recently-uploaded&tags%5B0%5D=tentacle" to "Tentacle"
+        "section:random" to "Random"
     )
 
     override suspend fun getMainPage(
@@ -47,7 +38,6 @@ class HstreamProvider : MainAPI() {
     ): HomePageResponse {
         val data = request.data
 
-        // Homepage tab sections (#tabs-*)
         if (data.startsWith("tab:")) {
             val parts = data.removePrefix("tab:").split("|")
             val tabId = parts[0]
@@ -71,8 +61,8 @@ class HstreamProvider : MainAPI() {
                 )
             }
 
-            val pageUrl = "$mainUrl/$searchPath&page=$page"
-            val doc = app.get(pageUrl).document
+            val sep = if (searchPath.contains("?")) "&" else "?"
+            val doc = app.get("$mainUrl/$searchPath${sep}page=$page").document
             val items = doc.parseEpisodeCards()
             return newHomePageResponse(
                 HomePageList(request.name, items, isHorizontalImages = isHorizontal),
@@ -80,7 +70,6 @@ class HstreamProvider : MainAPI() {
             )
         }
 
-        // Homepage "Random" section (single page only)
         if (data == "section:random") {
             if (page > 1) {
                 return newHomePageResponse(HomePageList(request.name, emptyList()), false)
@@ -98,9 +87,8 @@ class HstreamProvider : MainAPI() {
             return newHomePageResponse(HomePageList(request.name, items), false)
         }
 
-        // Category / tag search URLs
-        val url = if (page == 1) data else "$data&page=$page"
-        val doc = app.get(url).document
+        val sep = if (data.contains("?")) "&" else "?"
+        val doc = app.get("$data${sep}page=$page").document
         val items = doc.parseEpisodeCards()
         return newHomePageResponse(
             HomePageList(request.name, items),
@@ -112,7 +100,6 @@ class HstreamProvider : MainAPI() {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
 
-        // Site search form is POST /search with CSRF _token + live-search field
         val postResults = runCatching {
             val homeResp = app.get("$mainUrl/")
             val token = homeResp.document.selectFirst("input[name=_token]")?.attr("value")
@@ -133,32 +120,41 @@ class HstreamProvider : MainAPI() {
 
         if (postResults.isNotEmpty()) return postResults
 
-        // Fallback: Livewire URL query param (?s=) from nav-live-search
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
-        val fallbackDoc = app.get("$mainUrl/search?s=$encoded").document
-        return fallbackDoc.parseEpisodeCards()
+        return app.get("$mainUrl/search?s=$encoded").document.parseEpisodeCards()
     }
 
     override suspend fun load(url: String): LoadResponse? {
         val doc = app.get(url).document
 
-        val title = doc.selectFirst("meta[property=og:title]")?.attr("content")
-            ?.substringBefore("|")?.trim()
+        val title = doc.selectFirst("h1 a, h1")?.text()?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?: doc.selectFirst("h1")?.text()?.trim()
+            ?: doc.selectFirst("meta[property=og:title]")?.attr("content")
+                ?.substringBefore("|")?.trim()
             ?: return null
 
-        val poster = fixUrlNull(doc.selectFirst("meta[property=og:image]")?.attr("content"))
-        val plot = doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
-        val tags = doc.select("a[href*='tags%5B0%5D='], a[href*='tags[0]=']")
+        val poster = fixUrlNull(
+            doc.selectFirst("video[data-poster]")?.attr("data-poster")
+                ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
+        )
+
+        val plot = doc.selectFirst("h2:contains(Description) + p")?.text()?.trim()
+            ?: doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
+
+        val tags = doc.select("h2:contains(Genres) + div a")
             .map { it.text().trim() }
             .filter { it.isNotEmpty() }
             .distinct()
+
+        val recommendations = doc.select("p:contains(More from) + div li")
+            .mapNotNull { it.toSearchResult() }
+            .distinctBy { it.url }
 
         return newMovieLoadResponse(title, url, TvType.NSFW, url) {
             this.posterUrl = poster
             this.plot = plot
             this.tags = tags.ifEmpty { null }
+            this.recommendations = recommendations.ifEmpty { null }
         }
     }
 
@@ -168,51 +164,74 @@ class HstreamProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Placeholder until the /hentai/<slug> watch page HTML / player API is provided.
         val doc = app.get(data).document
         var found = false
 
-        doc.select("video source[src], video[src]").forEach { el ->
-            val src = fixUrlNull(el.attr("src")) ?: return@forEach
-            val type = if (src.contains(".m3u8", ignoreCase = true)) {
-                ExtractorLinkType.M3U8
-            } else {
-                ExtractorLinkType.VIDEO
+        doc.select("video source[src]").forEach { source ->
+            val src = fixUrlNull(source.attr("src")) ?: return@forEach
+            val sizeAttr = source.attr("size").trim()
+            val mode = source.attr("mode").trim().lowercase()
+
+            val quality = when (sizeAttr) {
+                "2160" -> Qualities.P2160.value
+                "1081", "1080" -> Qualities.P1080.value
+                "720" -> Qualities.P720.value
+                "480" -> Qualities.P480.value
+                else -> getQualityFromString(sizeAttr)
             }
+
+            val label = when (sizeAttr) {
+                "1081" -> "$name 1080p48"
+                "" -> name
+                else -> "$name ${sizeAttr}p"
+            }
+
+            val linkType = when {
+                mode == "mpd" || src.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
+                src.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
+                else -> ExtractorLinkType.VIDEO
+            }
+
             callback.invoke(
                 newExtractorLink(
-                    source = this.name,
-                    name = this.name,
+                    source = name,
+                    name = label,
                     url = src,
-                    type = type
+                    type = linkType
                 ) {
-                    this.referer = data
-                    this.quality = Qualities.Unknown.value
+                    this.referer = "$mainUrl/"
+                    this.quality = quality
                 }
             )
             found = true
         }
 
-        doc.select("iframe[src]").forEach { iframe ->
-            val embed = fixUrlNull(iframe.attr("src")) ?: return@forEach
-            if (loadExtractor(embed, data, subtitleCallback, callback)) {
-                found = true
+        doc.select("a[href$='.ass'], a[href$='.vtt'], a[href$='.srt']").forEach { sub ->
+            val subUrl = fixUrlNull(sub.attr("href")) ?: return@forEach
+            val langLabel = sub.text().trim().ifEmpty { "English" }
+            subtitleCallback.invoke(SubtitleFile(langLabel, subUrl))
+        }
+
+        if (!found) {
+            doc.select("iframe[src]").forEach { iframe ->
+                val embed = fixUrlNull(iframe.attr("src")) ?: return@forEach
+                if (loadExtractor(embed, data, subtitleCallback, callback)) {
+                    found = true
+                }
             }
         }
 
         return found
     }
 
-    private fun Document.parseEpisodeCards(): List<SearchResponse> {
-        return this.select("div.episode-item").mapNotNull { it.toSearchResult() }
-    }
+    private fun Document.parseEpisodeCards(): List<SearchResponse> =
+        select("div.episode-item").mapNotNull { it.toSearchResult() }
 
-    private fun Document.hasNextPage(currentPage: Int): Boolean {
-        return this.selectFirst("a[rel=next], a[href*=page=${currentPage + 1}]") != null
-    }
+    private fun Document.hasNextPage(currentPage: Int): Boolean =
+        selectFirst("a[rel=next], a[href*=page=${currentPage + 1}]") != null
 
     private fun Element.toSearchResult(): SearchResponse? {
-        val anchor = this.selectFirst("a[href*='/hentai/']") ?: return null
+        val anchor = selectFirst("a[href*='/hentai/']") ?: return null
         val href = fixUrlNull(anchor.attr("href")) ?: return null
         val img = anchor.selectFirst("img")
 
@@ -239,3 +258,4 @@ class HstreamProvider : MainAPI() {
         }
     }
 }
+
