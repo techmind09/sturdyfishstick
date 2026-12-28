@@ -245,16 +245,16 @@ class HstreamProvider : MainAPI() {
             .joinToString(" ") { it.text().trim() }
             .lowercase()
 
-        val qualityInt: Int? = when {
-            badgeText.contains("4k") -> Qualities.P2160.value
-            badgeText.contains("fhd") || badgeText.contains("1080") -> Qualities.P1080.value
-            badgeText.contains("hd") || badgeText.contains("720") -> Qualities.P720.value
+        val searchQuality: SearchQuality? = when {
+            badgeText.contains("4k") -> SearchQuality.FourK
+            badgeText.contains("fhd") || badgeText.contains("1080") -> SearchQuality.BlueRay
+            badgeText.contains("hd") || badgeText.contains("720") -> SearchQuality.HD
             else -> null
         }
 
         return newMovieSearchResponse(title, href, TvType.NSFW) {
             this.posterUrl = posterUrl
-            this.quality = qualityInt
+            this.quality = searchQuality
         }
     }
 }
