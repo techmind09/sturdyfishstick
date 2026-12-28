@@ -32,30 +32,46 @@ class EmbedOrigin : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val headers = mapOf(
+        val pageHeaders = mapOf(
             "Referer" to (referer ?: "$mainUrl/"),
             "User-Agent" to USER_AGENT
         )
-        val res = app.get(url, headers = headers).text
-
+        val streamHeaders = mapOf(
+            "Referer" to "$mainUrl/",
+            "User-Agent" to USER_AGENT
+        )
+        val res = app.get(url, headers = pageHeaders).text
         val unpacked = getAndUnpack(res)
         val sourceText = if (unpacked.isNotBlank()) unpacked else res
 
-        val m3u8Url = Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""")
-            .find(sourceText)?.groupValues?.get(1)
+        // Master .m3u8 directly bhejo taaki separate HLS audio tracks drop na hon
+        val m3u8Url = Regex("""["'](https?:\\?/\\?/[^"']+\.m3u8[^"']*)["']""")
+            .find(sourceText)
+            ?.groupValues
+            ?.get(1)
+            ?.replace("\\/", "/")
 
         if (!m3u8Url.isNullOrBlank()) {
-            M3u8Helper.generateM3u8(
-                name,
-                m3u8Url,
-                referer = "$mainUrl/",
-                headers = headers
-            ).forEach(callback)
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = name,
+                    url = m3u8Url,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.quality = Qualities.Unknown.value
+                    this.headers = streamHeaders
+                }
+            )
             return
         }
 
-        val mp4Url = Regex("""["'](https?://[^"']+\.mp4[^"']*)["']""")
-            .find(sourceText)?.groupValues?.get(1)
+        val mp4Url = Regex("""["'](https?:\\?/\\?/[^"']+\.mp4[^"']*)["']""")
+            .find(sourceText)
+            ?.groupValues
+            ?.get(1)
+            ?.replace("\\/", "/")
 
         if (!mp4Url.isNullOrBlank()) {
             callback.invoke(
@@ -67,6 +83,7 @@ class EmbedOrigin : ExtractorApi() {
                 ) {
                     this.referer = "$mainUrl/"
                     this.quality = Qualities.Unknown.value
+                    this.headers = streamHeaders
                 }
             )
         }
@@ -84,29 +101,45 @@ class Vidara : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val headers = mapOf(
+        val pageHeaders = mapOf(
             "Referer" to (referer ?: "$mainUrl/"),
             "User-Agent" to USER_AGENT
         )
-        val res = app.get(url, headers = headers).text
+        val streamHeaders = mapOf(
+            "Referer" to "$mainUrl/",
+            "User-Agent" to USER_AGENT
+        )
+        val res = app.get(url, headers = pageHeaders).text
         val unpacked = getAndUnpack(res)
         val sourceText = if (unpacked.isNotBlank()) unpacked else res
 
-        val m3u8Url = Regex("""["'](https?://[^"']+\.m3u8[^"']*)["']""")
-            .find(sourceText)?.groupValues?.get(1)
+        val m3u8Url = Regex("""["'](https?:\\?/\\?/[^"']+\.m3u8[^"']*)["']""")
+            .find(sourceText)
+            ?.groupValues
+            ?.get(1)
+            ?.replace("\\/", "/")
 
         if (!m3u8Url.isNullOrBlank()) {
-            M3u8Helper.generateM3u8(
-                name,
-                m3u8Url,
-                referer = "$mainUrl/",
-                headers = headers
-            ).forEach(callback)
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = name,
+                    url = m3u8Url,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.quality = Qualities.Unknown.value
+                    this.headers = streamHeaders
+                }
+            )
             return
         }
 
-        val mp4Url = Regex("""["'](https?://[^"']+\.mp4[^"']*)["']""")
-            .find(sourceText)?.groupValues?.get(1)
+        val mp4Url = Regex("""["'](https?:\\?/\\?/[^"']+\.mp4[^"']*)["']""")
+            .find(sourceText)
+            ?.groupValues
+            ?.get(1)
+            ?.replace("\\/", "/")
 
         if (!mp4Url.isNullOrBlank()) {
             callback.invoke(
@@ -118,6 +151,7 @@ class Vidara : ExtractorApi() {
                 ) {
                     this.referer = "$mainUrl/"
                     this.quality = Qualities.Unknown.value
+                    this.headers = streamHeaders
                 }
             )
         }
