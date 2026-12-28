@@ -13,7 +13,8 @@ import java.net.URLEncoder
 private data class SubCatMatch(
     val title: String,
     val url: String,
-    val score: Int
+    val score: Int,
+    val isFromHindi: Boolean
 )
 
 class JavSubbedProvider : MainAPI() {
@@ -41,7 +42,12 @@ class JavSubbedProvider : MainAPI() {
     }
 
     private val ignoredHyphenPrefixes = setOf(
-        "PART", "EP", "DISC", "PAGE", "POST", "SEASON", "YEAR", "VER"
+        "PART", "EP", "DISC", "PAGE", "POST", "SEASON", "YEAR", "VER",
+        "HD", "FHD", "UHD", "SD", "VR", "X", "H"
+    )
+
+    private val ignoredExactCodes = setOf(
+        "H-264", "H-265", "X-264", "X-265"
     )
 
     private val ignoredLoosePrefixes = setOf(
@@ -52,6 +58,10 @@ class JavSubbedProvider : MainAPI() {
         "NOW", "DAY", "ROOM", "AGE", "END", "VER", "VERSION", "HTTP", "HTTPS",
         "HTML", "PHP", "COM", "NET", "ORG", "SIZE", "CODE", "ITEM", "USER",
         "FILE", "DATA", "INFO", "LINK", "BLOG", "AV", "MP"
+    )
+
+    private val otherLangNamesRegex = Regex(
+        """(?i)\b(english|japanese|chinese|spanish|french|german|korean|arabic|russian|portuguese|indonesian|vietnamese|thai|italian|turkish|polish|dutch|swedish|persian|bengali|tamil|telugu|malayalam|urdu)\b"""
     )
 
     override val mainPage = mainPageOf(
@@ -164,7 +174,8 @@ class JavSubbedProvider : MainAPI() {
             ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
             ?: ""
 
-        val javCode = extractJavCode(pageTitle) ?: extractJavCode(data)
+        // Title aur URL slug dono se possible JAV codes nikalo
+        val javCodes = extractJavCodes(pageTitle, data)
         val embedUrls = linkedSetOf<String>()
 
         document.select(".responsive-player iframe, .myiframe iframe, iframe.responsive-iframe")
@@ -209,10 +220,10 @@ class JavSubbedProvider : MainAPI() {
         }
 
         return coroutineScope {
-            val subJob = if (!javCode.isNullOrBlank()) {
+            val subJob = if (javCodes.isNotEmpty()) {
                 launch {
                     runCatching {
-                        loadSubtitleCatHindiOnly(javCode, hindiOnlySubtitleCallback)
+                        loadSubtitleCatHindiOnly(javCodes, hindiOnlySubtitleCallback)
                     }
                 }
             } else null
@@ -249,7 +260,6 @@ class JavSubbedProvider : MainAPI() {
             return true
         }
 
-        // Agar host generic label ("Unknown", "Subtitle 1", blank) bheje to sirf file extension se check karo
         val isGenericLang = lower.isBlank() ||
             Regex("""(?i)^(sub(title)?s?|track|unknown|default|auto|cc|original|orig)(\s*#?\d+)?$""")
                 .matches(lower)
@@ -257,58 +267,66 @@ class JavSubbedProvider : MainAPI() {
             val decodedFile = runCatching {
                 URLDecoder.decode(sub.url.substringBefore("?").replace("+", "%2B"), "UTF-8")
             }.getOrDefault(sub.url.substringBefore("?")).substringAfterLast("/")
-            return Regex("""(?i)[-_.](hi|hin|hindi)\.(srt|vtt|ass|ssa)$""").containsMatchIn(decodedFile)
+            return Regex("""(?i)[-_.(\s](hi|hin|hindi)(?:[-_.]in)?(?:[-_.]\d+)?\)?\.(srt|vtt|ass|ssa)$""")
+                .containsMatchIn(decodedFile)
         }
 
         return false
     }
 
-    private fun extractJavCode(input: String): String? {
-        if (input.isBlank()) return null
+    private fun extractJavCodes(vararg inputs: String): List<String> {
+        val codes = linkedSetOf<String>()
+        val dashNormalizeRegex = Regex("[\u2010-\u2015\u2212]")
 
-        // 1. FC2-PPV-5028739
-        Regex("""(?i)(?<![a-z0-9])FC2[-_\s]*(?:PPV[-_\s]*)?(\d{5,8})(?![0-9])""")
-            .find(input)?.let { return "FC2-PPV-${it.groupValues[1]}" }
+        for (rawInput in inputs) {
+            if (rawInput.isBlank()) continue
+            val input = dashNormalizeRegex.replace(rawInput, "-")
 
-        // 2. 300MIUM-912 / 200GANA-2890
-        Regex("""(?i)(?<![a-z0-9])(\d{3}[a-z]{2,5})[-_\s]+(\d{3,4})(?![0-9a-z])""")
-            .find(input)?.let { return "${it.groupValues[1].uppercase()}-${it.groupValues[2]}" }
+            // 1. FC2-PPV-5028739
+            Regex("""(?i)(?<![a-z0-9])FC2[-_\s]*(?:PPV[-_\s]*)?(\d{5,8})(?![0-9])""")
+                .findAll(input).forEach { codes.add("FC2-PPV-${it.groupValues[1]}") }
 
-        // 3. Uncensored date code (e.g. 022823-001)
-        Regex("""(?<!\d)(\d{6})[-_](\d{2,3})(?!\d)""")
-            .find(input)?.let { return "${it.groupValues[1]}-${it.groupValues[2]}" }
+            // 2. 300MIUM-912 / 200GANA-2890
+            Regex("""(?i)(?<![a-z0-9])(\d{3}[a-z]{2,5})[-_\s]+(\d{3,4})(?![0-9])""")
+                .findAll(input).forEach { codes.add("${it.groupValues[1].uppercase()}-${it.groupValues[2]}") }
 
-        // 4. Standard hyphenated codes (ROE-607, DLDSS-587, C-3003, T28-612, S2MBD-012)
-        Regex("""(?i)(?<![a-z0-9])([a-z]{2,6}|[a-z]\d[a-z]{1,4}|[a-z]\d{1,2}|[a-z])[-_]+(\d{3,5})(?![0-9a-z])""")
-            .findAll(input)
-            .forEach { m ->
-                val prefix = m.groupValues[1].uppercase()
-                if (prefix !in ignoredHyphenPrefixes) {
-                    return "$prefix-${m.groupValues[2]}"
+            // 3. Uncensored date code (e.g. 022823-001)
+            Regex("""(?<!\d)(\d{6})[-_](\d{2,3})(?!\d)""")
+                .findAll(input).forEach { codes.add("${it.groupValues[1]}-${it.groupValues[2]}") }
+
+            // 4. Standard hyphenated codes (ROE-607, ROE-607C, START-123, C-3003, T28-612)
+            Regex("""(?i)(?<![a-z0-9])([a-z]{2,7}|[a-z]\d[a-z]{1,4}|[a-z]\d{1,2}|[a-z])[-_]+(\d{3,5})(?![0-9])""")
+                .findAll(input)
+                .forEach { m ->
+                    val prefix = m.groupValues[1].uppercase()
+                    val candidate = "$prefix-${m.groupValues[2]}"
+                    if (prefix !in ignoredHyphenPrefixes && candidate !in ignoredExactCodes) {
+                        codes.add(candidate)
+                    }
                 }
-            }
 
-        // 5. Space-separated fallback (e.g. "Roe 607")
-        Regex("""(?i)(?<![a-z0-9])([a-z]{2,6})\s+(\d{3,5})(?![0-9a-z])""")
-            .findAll(input)
-            .forEach { m ->
-                val prefix = m.groupValues[1].uppercase()
-                if (prefix !in ignoredLoosePrefixes) {
-                    return "$prefix-${m.groupValues[2]}"
+            // 5. Space-separated fallback (e.g. "Roe 607")
+            Regex("""(?i)(?<![a-z0-9])([a-z]{2,7})\s+(\d{3,5})(?![0-9])""")
+                .findAll(input)
+                .forEach { m ->
+                    val prefix = m.groupValues[1].uppercase()
+                    if (prefix !in ignoredLoosePrefixes) {
+                        codes.add("$prefix-${m.groupValues[2]}")
+                    }
                 }
-            }
 
-        // 6. Compact fallback without separator (e.g. "ROE607", "VENU392")
-        Regex("""(?i)(?<![a-z0-9])([a-z]{2,6})(\d{3,5})(?![0-9a-z])""")
-            .findAll(input)
-            .forEach { m ->
-                val prefix = m.groupValues[1].uppercase()
-                if (prefix !in ignoredLoosePrefixes) {
-                    return "$prefix-${m.groupValues[2]}"
+            // 6. Compact fallback without separator (e.g. "ROE607", "VENU392")
+            Regex("""(?i)(?<![a-z0-9])([a-z]{2,7})(\d{3,5})(?![0-9])""")
+                .findAll(input)
+                .forEach { m ->
+                    val prefix = m.groupValues[1].uppercase()
+                    if (prefix !in ignoredLoosePrefixes) {
+                        codes.add("$prefix-${m.groupValues[2]}")
+                    }
                 }
-            }
+        }
 
-        return null
+        return codes.toList().take(3)
     }
 
     private fun buildCodeMatchRegex(code: String): Regex {
@@ -340,110 +358,138 @@ class JavSubbedProvider : MainAPI() {
     }
 
     private suspend fun loadSubtitleCatHindiOnly(
-        javCode: String,
+        javCodes: List<String>,
         subtitleCallback: (SubtitleFile) -> Unit
     ) {
-        val matchRegex = buildCodeMatchRegex(javCode)
-        val searchQueries = buildList {
-            add(javCode)
-            val compact = javCode.replace("-", "")
-            if (compact != javCode) add(compact)
-            val fc2Num = Regex("""^FC2-PPV-(\d+)$""").find(javCode)?.groupValues?.get(1)
-            if (fc2Num != null) add(fc2Num)
-        }
-
         val visitedPages = mutableSetOf<String>()
         val seenSrtUrls = linkedSetOf<String>()
-        val hindiTracks = mutableListOf<String>()
+        val hindiTracks = mutableListOf<Pair<String, String>>()
         var checkedPages = 0
-        val maxPagesToCheck = 8
+        val maxPagesToCheck = 15
         val maxHindiTracks = 4
 
-        for (query in searchQueries) {
+        for (javCode in javCodes) {
             if (checkedPages >= maxPagesToCheck || hindiTracks.size >= maxHindiTracks) break
 
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val searchUrl = "$subCatUrl/index.php?search=$encoded"
-            val html = runCatching {
-                app.get(searchUrl, headers = subCatHeaders).text
-            }.getOrNull() ?: continue
-            val doc = Jsoup.parse(html, searchUrl)
+            val matchRegex = buildCodeMatchRegex(javCode)
+            val searchQueries = buildList {
+                add(javCode)
+                val spaced = javCode.replace("-", " ")
+                if (spaced != javCode) add(spaced)
+                val compact = javCode.replace("-", "")
+                if (compact != javCode) add(compact)
+                val fc2Num = Regex("""^FC2-PPV-(\d+)$""").find(javCode)?.groupValues?.get(1)
+                if (fc2Num != null) add(fc2Num)
+            }
 
-            val candidates = doc.select("table.sub-table tbody tr").mapNotNull { row ->
-                val link = row.selectFirst("td a[href*='subs/']") ?: return@mapNotNull null
-                val rawHref = link.attr("href").trim()
-                val title = link.text().trim()
+            for (query in searchQueries) {
+                if (checkedPages >= maxPagesToCheck || hindiTracks.size >= maxHindiTracks) break
 
-                if (
-                    rawHref.isBlank() ||
-                    title.isBlank() ||
-                    title.contains("<") ||
-                    rawHref.contains("<") ||
-                    rawHref.contains("%3c", ignoreCase = true) ||
-                    rawHref.contains("onload", ignoreCase = true)
-                ) {
-                    return@mapNotNull null
+                val encoded = URLEncoder.encode(query, "UTF-8")
+                val searchUrl = "$subCatUrl/index.php?search=$encoded"
+                val html = runCatching {
+                    app.get(searchUrl, headers = subCatHeaders, timeout = 20L).text
+                }.getOrNull() ?: continue
+                var doc = Jsoup.parse(html, searchUrl)
+                var rows = doc.select("table.sub-table tbody tr")
+
+                val totalFound = Regex("""(\d[\d,]*)\s+subtitle""")
+                    .find(doc.selectFirst("h2.sec-title")?.ownText().orEmpty())
+                    ?.groupValues?.get(1)
+                    ?.replace(",", "")
+                    ?.toIntOrNull() ?: 0
+
+                val loadMoreLink = doc.selectFirst("a[href*='show=1000']")
+                if (totalFound > rows.size && loadMoreLink != null) {
+                    val moreUrl = loadMoreLink.absUrl("href").takeIf { it.startsWith("http") }
+                        ?: "$searchUrl&show=1000"
+                    val moreHtml = runCatching {
+                        app.get(moreUrl, headers = subCatHeaders, timeout = 20L).text
+                    }.getOrNull()
+                    if (!moreHtml.isNullOrBlank()) {
+                        doc = Jsoup.parse(moreHtml, moreUrl)
+                        rows = doc.select("table.sub-table tbody tr")
+                    }
                 }
 
-                if (!matchRegex.containsMatchIn(title)) return@mapNotNull null
+                val candidates = rows.mapNotNull { row ->
+                    val link = row.selectFirst("td a[href*='subs/']") ?: return@mapNotNull null
+                    val rawHref = link.attr("href").trim()
+                    val title = link.text().trim()
 
-                val absUrl = link.absUrl("href").takeIf { it.startsWith("http") }
-                    ?: "$subCatUrl/${rawHref.trimStart('.', '/')}"
-                if (absUrl in visitedPages) return@mapNotNull null
+                    if (
+                        rawHref.isBlank() ||
+                        title.isBlank() ||
+                        title.contains("<") ||
+                        rawHref.contains("<") ||
+                        rawHref.contains("%3c", ignoreCase = true) ||
+                        rawHref.contains("onload", ignoreCase = true)
+                    ) {
+                        return@mapNotNull null
+                    }
 
-                val rowText = row.text()
-                val isGood = row.selectFirst("td.sub-table__stars")?.text()?.contains("👍") == true
-                val downloads = parseMetricCount(row, "Download")
-                val languages = parseMetricCount(row, "Language")
+                    if (!matchRegex.containsMatchIn(title)) return@mapNotNull null
 
-                var score = languages.coerceAtMost(100) * 15 + downloads.coerceAtMost(500)
-                if (isGood) score += 300
-                if (rowText.contains("translated from Hindi", ignoreCase = true)) score += 400
-                if (rowText.contains("translated from Japanese", ignoreCase = true)) score += 80
-                if (title.equals(javCode, ignoreCase = true)) score += 40
+                    val absUrl = link.absUrl("href").takeIf { it.startsWith("http") }
+                        ?: "$subCatUrl/${rawHref.trimStart('.', '/')}"
+                    if (absUrl in visitedPages) return@mapNotNull null
 
-                SubCatMatch(title = title, url = absUrl, score = score)
-            }
-                .distinctBy { it.url }
-                .sortedByDescending { it.score }
+                    val rowText = row.text()
+                    val isFromHindi = rowText.contains("translated from Hindi", ignoreCase = true)
+                    val isGood = row.selectFirst("td.sub-table__stars")?.text()?.contains("👍") == true
+                    val downloads = parseMetricCount(row, "Download")
+                    val languages = parseMetricCount(row, "Language")
 
-            for (match in candidates) {
-                if (checkedPages >= maxPagesToCheck || hindiTracks.size >= maxHindiTracks) break
-                if (!visitedPages.add(match.url)) continue
-                checkedPages++
+                    var score = languages.coerceAtMost(100) * 15 + downloads.coerceAtMost(500)
+                    if (isGood) score += 300
+                    if (isFromHindi) score += 500
+                    if (rowText.contains("translated from Japanese", ignoreCase = true)) score += 80
+                    if (title.equals(javCode, ignoreCase = true)) score += 40
 
-                val detailHtml = runCatching {
-                    app.get(match.url, headers = subCatHeaders).text
-                }.getOrNull() ?: continue
-                val detailDoc = Jsoup.parse(detailHtml, match.url)
+                    SubCatMatch(title = title, url = absUrl, score = score, isFromHindi = isFromHindi)
+                }
+                    .distinctBy { it.url }
+                    .sortedByDescending { it.score }
 
-                detailDoc.select("a[href*='.srt']").forEach { link ->
-                    if (hindiTracks.size >= maxHindiTracks) return@forEach
-                    val srtUrl = link.absUrl("href").trim()
-                    if (srtUrl.isBlank() || !srtUrl.startsWith("http")) return@forEach
-                    if (!isHindiSubtitle(link, srtUrl)) return@forEach
-                    if (seenSrtUrls.add(srtUrl)) {
-                        hindiTracks.add(srtUrl)
+                for (match in candidates) {
+                    if (checkedPages >= maxPagesToCheck || hindiTracks.size >= maxHindiTracks) break
+                    if (!visitedPages.add(match.url)) continue
+                    checkedPages++
+
+                    val detailHtml = runCatching {
+                        app.get(match.url, headers = subCatHeaders, timeout = 20L).text
+                    }.getOrNull() ?: continue
+                    val detailDoc = Jsoup.parse(detailHtml, match.url)
+
+                    detailDoc.select("a[href*='.srt']").forEach { link ->
+                        if (hindiTracks.size >= maxHindiTracks) return@forEach
+                        val srtUrl = link.absUrl("href").trim()
+                        if (srtUrl.isBlank() || !srtUrl.startsWith("http")) return@forEach
+                        if (!isHindiSubtitle(link, srtUrl, match.isFromHindi)) return@forEach
+                        if (seenSrtUrls.add(srtUrl)) {
+                            hindiTracks.add(javCode to srtUrl)
+                        }
                     }
                 }
             }
         }
 
-        hindiTracks.forEachIndexed { index, srtUrl ->
+        hindiTracks.forEachIndexed { index, (code, srtUrl) ->
             val label = if (index == 0) {
-                "Hindi - SubtitleCat ($javCode)"
+                "Hindi - SubtitleCat ($code)"
             } else {
-                "Hindi - SubtitleCat ($javCode) #${index + 1}"
+                "Hindi - SubtitleCat ($code) #${index + 1}"
             }
             subtitleCallback.invoke(newSubtitleFile(label, srtUrl))
         }
     }
 
-    private fun isHindiSubtitle(link: Element, srtUrl: String): Boolean {
+    private fun isHindiSubtitle(link: Element, srtUrl: String, isFromHindi: Boolean): Boolean {
         val idAttr = link.attr("id").trim()
         if (idAttr.startsWith("download_", ignoreCase = true)) {
             val code = idAttr.substringAfter("_").trim().lowercase()
-            return code == "hi" || code == "hin" || code == "hindi" || code == "hi-in"
+            return code == "hi" || code == "hin" || code == "hindi" || code == "hi-in" ||
+                (isFromHindi && code == "orig")
         }
 
         val langAttr = link.attr("data-lang")
@@ -451,22 +497,41 @@ class JavSubbedProvider : MainAPI() {
             .trim()
             .lowercase()
         if (langAttr.isNotBlank()) {
-            return langAttr == "hi" || langAttr == "hin" || langAttr == "hindi" || langAttr == "hi-in"
+            return langAttr == "hi" || langAttr == "hin" || langAttr == "hindi" || langAttr == "hi-in" ||
+                (isFromHindi && langAttr == "orig")
         }
 
         val decodedName = runCatching {
             URLDecoder.decode(srtUrl.substringBefore("?").replace("+", "%2B"), "UTF-8")
         }.getOrDefault(srtUrl.substringBefore("?")).substringAfterLast("/")
 
-        if (Regex("""(?i)[-_.](hi|hin|hindi)\.srt$""").containsMatchIn(decodedName)) {
+        if (Regex("""(?i)[-_.(\s](hi|hin|hindi)(?:[-_.]in)?(?:[-_.]\d+)?\)?\.(srt|vtt)$""").containsMatchIn(decodedName)) {
             return true
         }
 
-        if (Regex("""(?i)-([a-z]{2,3}(?:-[A-Za-z0-9]{2,4})?|orig)\.srt$""").containsMatchIn(decodedName)) {
+        if (isFromHindi && Regex("""(?i)[-_.(\s]orig\)?\.(srt|vtt)$""").containsMatchIn(decodedName)) {
+            return true
+        }
+
+        if (Regex("""(?i)-([a-z]{2,3}(?:-[A-Za-z0-9]{2,4})?|orig)\.(srt|vtt)$""").containsMatchIn(decodedName)) {
             return false
         }
 
-        return Regex("""(?i)\bhindi\b""").containsMatchIn(link.text())
+        val linkText = link.text().trim()
+        if (linkText.contains("हिंदी") || linkText.contains("हिन्दी") || Regex("""(?i)\bhindi\b""").containsMatchIn(linkText)) {
+            return true
+        }
+
+        val parentText = link.parent()?.text()?.trim().orEmpty()
+        if (
+            parentText.length in 1..80 &&
+            (parentText.contains("हिंदी") || parentText.contains("हिन्दी") || Regex("""(?i)\bhindi\b""").containsMatchIn(parentText)) &&
+            !otherLangNamesRegex.containsMatchIn(parentText)
+        ) {
+            return true
+        }
+
+        return false
     }
 }
 
