@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
@@ -90,55 +91,14 @@ class WatchPorn : MainAPI() {
         RegexOption.IGNORE_CASE
     )
 
-    private val languageMap = mapOf(
-        "en" to "English",
-        "eng" to "English",
-        "hi" to "Hindi",
-        "ur" to "Urdu",
-        "bn" to "Bengali",
-        "ta" to "Tamil",
-        "te" to "Telugu",
-        "mr" to "Marathi",
-        "gu" to "Gujarati",
-        "pa" to "Punjabi",
-        "ml" to "Malayalam",
-        "kn" to "Kannada",
-        "or" to "Oriya",
-        "si" to "Sinhalese",
-        "ne" to "Nepali",
-        "ar" to "Arabic",
-        "es" to "Spanish",
-        "es-419" to "Spanish (Latin America)",
-        "fr" to "French",
-        "de" to "German",
-        "it" to "Italian",
-        "pt" to "Portuguese",
-        "pt-br" to "Portuguese (Brazil)",
-        "ru" to "Russian",
-        "ja" to "Japanese",
-        "ko" to "Korean",
-        "zh-cn" to "Chinese (Simplified)",
-        "zh-tw" to "Chinese (Traditional)",
-        "id" to "Indonesian",
-        "ms" to "Malay",
-        "tr" to "Turkish",
-        "vi" to "Vietnamese",
-        "th" to "Thai",
-        "nl" to "Dutch",
-        "pl" to "Polish",
-        "uk" to "Ukrainian",
-        "fa" to "Persian",
-        "he" to "Hebrew",
-        "iw" to "Hebrew",
-        "tl" to "Filipino",
-        "sv" to "Swedish",
-        "no" to "Norwegian",
-        "da" to "Danish",
-        "fi" to "Finnish",
-        "el" to "Greek",
-        "cs" to "Czech",
-        "ro" to "Romanian",
-        "hu" to "Hungarian"
+    // Explicit non-Hindi subtitle language codes to reject
+    private val nonHindiLangCodes = setOf(
+        "en", "eng", "ur", "bn", "ta", "te", "mr", "gu", "pa", "ml", "kn", "or",
+        "si", "ne", "ar", "es", "es-419", "fr", "de", "it", "pt", "pt-br", "ru",
+        "ja", "ko", "zh-cn", "zh-tw", "id", "ms", "tr", "vi", "th", "nl", "pl",
+        "uk", "fa", "he", "iw", "tl", "sv", "no", "da", "fi", "el", "cs", "ro",
+        "hu", "sq", "bs", "hr", "sr", "sr-me", "sl", "sk", "bg", "ca", "et", "lv",
+        "lt", "is", "ga", "cy", "eu", "gl", "af", "sw", "zu", "xh"
     )
 
     private data class SubCatRow(
@@ -275,18 +235,22 @@ class WatchPorn : MainAPI() {
         val pageHtml = response.text
         val cookies = response.cookies
 
-        // Extract subtitles if embedded in page html/player source
+        // Emit embedded subtitles only when they are Hindi (block English & other languages)
         val subRegex = Regex("""file:\s*"([^"]+\.(?:vtt|srt))"""")
         subRegex.findAll(pageHtml).forEach { match ->
-            val subUrl = fixUrlNull(match.groupValues[1])
-            if (subUrl != null) {
-                subtitleCallback.invoke(
-                    SubtitleFile("English", subUrl)
-                )
+            val subUrl = fixUrlNull(match.groupValues[1]) ?: return@forEach
+            val blockStart = pageHtml.lastIndexOf('{', match.range.first).takeIf { it >= 0 }
+                ?: maxOf(0, match.range.first - 60)
+            val blockEnd = pageHtml.indexOf('}', match.range.last).takeIf { it >= 0 }?.plus(1)
+                ?: minOf(pageHtml.length, match.range.last + 60)
+            val trackBlock = pageHtml.substring(blockStart, blockEnd)
+
+            if (isHindiEmbeddedTrack(subUrl, trackBlock)) {
+                subtitleCallback.invoke(SubtitleFile("Hindi", subUrl))
             }
         }
 
-        // Fetch matching subtitles from Subtitle Cat across title, actor & studio patterns
+        // Fetch Hindi-only matching subtitles from Subtitle Cat across title, actor & studio patterns
         val pageDoc = Jsoup.parse(pageHtml)
         val videoTitle = pageDoc.selectFirst("h1.wp-vi__title")?.text()?.trim()?.ifEmpty { null }
             ?: pageDoc.selectFirst("meta[property=og:title]")?.attr("content")
@@ -341,14 +305,16 @@ class WatchPorn : MainAPI() {
                     if (!hasStrongDirectMatch) {
                         val quickScore = scoreCandidate(parsed, titleVariants, actors, studioKeys)
                         if (quickScore != null && !quickScore.isActorFallback &&
-                            quickScore.score >= 1.25 && (parsed.sizeBytes == 0L || parsed.sizeBytes >= 1000L)
+                            quickScore.score >= 1.25 &&
+                            (parsed.sizeBytes == 0L || parsed.sizeBytes >= 1000L) &&
+                            (parsed.languages > 0 || parsed.translatedFrom.equals("Hindi", ignoreCase = true))
                         ) {
                             hasStrongDirectMatch = true
                         }
                     }
                 }
 
-                // Stop extra network calls once we already have a strong direct title match
+                // Stop extra network calls once we already have a strong translated/Hindi direct match
                 if (hasStrongDirectMatch) break
             } catch (e: CancellationException) {
                 throw e
@@ -365,11 +331,11 @@ class WatchPorn : MainAPI() {
         val directMatches = scored.filter { !it.isActorFallback }
         val pool = if (directMatches.isNotEmpty()) directMatches else scored
 
-        // Deduplicate near-identical uploads (keep highest-scored / English / most-languages version)
+        // Check up to 5 distinct top matches so we skip pages that don't have a Hindi file yet
         val topMatches = pool
             .sortedByDescending { it.score }
             .distinctBy { normalizeText(cleanCandidateNoise(it.row.title)) }
-            .take(3)
+            .take(5)
 
         val seenSubUrls = mutableSetOf<String>()
         val foundSubs = mutableListOf<Triple<Int, String, String>>()
@@ -388,18 +354,22 @@ class WatchPorn : MainAPI() {
                 for (link in subLinks) {
                     val rawSubHref = link.attr("href").trim()
                     val subUrl = resolveSubtitleCatUrl(match.row.pageUrl, rawSubHref).replace(" ", "%20")
-                    if (!seenSubUrls.add(subUrl)) continue
+                    if (subUrl in seenSubUrls) continue
 
-                    val baseLabel = extractSubtitleLang(subUrl, link.text().trim(), match.row.translatedFrom)
-                    val label = if (match.isActorFallback) "$baseLabel [Actor]" else baseLabel
+                    // Strictly allow Hindi subtitles only
+                    if (!isHindiSubtitleCatLink(subUrl, link, match.row.translatedFrom)) continue
+
+                    seenSubUrls.add(subUrl)
+                    val label = if (match.isActorFallback) "SubtitleCat (Hindi) [Actor]" else "SubtitleCat (Hindi)"
                     val priority = when {
-                        label.contains("English", ignoreCase = true) -> 0
-                        label.contains("Hindi", ignoreCase = true) -> 1
-                        label.contains("Original", ignoreCase = true) -> 2
-                        else -> 3
+                        match.row.translatedFrom.equals("Hindi", ignoreCase = true) -> 0
+                        !match.isActorFallback -> 1
+                        else -> 2
                     }
                     foundSubs.add(Triple(priority, label, subUrl))
                 }
+
+                if (foundSubs.size >= 3) break
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -413,8 +383,98 @@ class WatchPorn : MainAPI() {
 
         Log.d(
             name,
-            "SubtitleCat queries=${searchQueries.size}, pool=${candidateRows.size}, matched=${topMatches.size}, subs=${foundSubs.size} for '$videoTitle'"
+            "SubtitleCat Hindi queries=${searchQueries.size}, pool=${candidateRows.size}, checked=${topMatches.size}, hindiSubs=${foundSubs.size} for '$videoTitle'"
         )
+    }
+
+    private fun isHindiEmbeddedTrack(subUrl: String, trackBlock: String): Boolean {
+        val labelValues = Regex("""(?:label|srclang|lang)\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(trackBlock)
+            .map { it.groupValues[1].trim() }
+            .toList()
+
+        if (labelValues.isNotEmpty()) {
+            return labelValues.any { value ->
+                val low = value.lowercase(Locale.ROOT)
+                low == "hi" || low == "hi-in" || low == "hin" ||
+                    low.contains("hindi") || value.contains("हिन्दी") || value.contains("हिंदी")
+            }
+        }
+
+        val rawFileName = subUrl.substringBefore("?").substringBefore("#").substringAfterLast("/")
+        val fileName = safeUrlDecode(rawFileName.replace("+", "%2B"))
+        val codeMatch = Regex(
+            """(?:^|[-_.\s(\[])(pt-br|zh-cn|zh-tw|es-419|sr-me|hi-in|hindi|hin|[a-z]{2,3})(?:[)\]]|\s)*\.(?:srt|vtt)$""",
+            RegexOption.IGNORE_CASE
+        ).find(fileName)
+        val rawCode = codeMatch?.groupValues?.get(1)
+        val code = rawCode?.lowercase(Locale.ROOT)
+
+        return when (code) {
+            "hindi", "hin", "hi-in" -> true
+            "hi" -> rawCode == "hi"
+            else -> false
+        }
+    }
+
+    private fun isHindiSubtitleCatLink(
+        subUrl: String,
+        link: Element,
+        translatedFrom: String?
+    ): Boolean {
+        val rawFileName = subUrl.substringBefore("?").substringBefore("#").substringAfterLast("/")
+        val fileName = safeUrlDecode(rawFileName.replace("+", "%2B"))
+
+        val attrLang = listOf(link.attr("hreflang"), link.attr("data-lang"))
+            .firstOrNull { it.isNotBlank() }?.trim()?.lowercase(Locale.ROOT)
+        if (attrLang != null && attrLang !in setOf("hi", "hi-in", "hin", "hindi")) {
+            return false
+        }
+
+        val linkText = link.text().trim()
+        val parentText = link.parent()?.text()?.trim()?.takeIf { it.length <= 80 }.orEmpty()
+        val combinedMeta = listOf(linkText, link.attr("title"), link.attr("aria-label"), parentText)
+            .joinToString(" ")
+            .replace(Regex("""translated\s+from\s+[a-z]+""", RegexOption.IGNORE_CASE), " ")
+            .trim()
+        val hasHindiLabel = Regex("""\bhindi\b|हिन्दी|हिंदी""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(combinedMeta)
+
+        // Match compound codes (pt-br, hi-in, etc.) or final trailing code right before .srt/.vtt
+        // so filenames like "...-en-hi.srt" resolve to "hi" and "...-hi-en.srt" resolve to "en"
+        val codeMatch = Regex(
+            """(?:^|[-_.\s(\[])(pt-br|zh-cn|zh-tw|es-419|sr-me|hi-in|orig|original|hindi|hin|[a-z]{2,3})(?:[)\]]|\s)*\.(?:srt|vtt)$""",
+            RegexOption.IGNORE_CASE
+        ).find(fileName)
+        val rawCode = codeMatch?.groupValues?.get(1)
+        val code = rawCode?.lowercase(Locale.ROOT)
+
+        // Accept original file only when the source language itself is Hindi
+        if (code == "orig" || code == "original") {
+            return translatedFrom.equals("Hindi", ignoreCase = true)
+        }
+
+        // Reject explicit non-Hindi language codes (e.g. -en, -es, -pt-BR, -id, -tr, -ur)
+        if (code != null && code in nonHindiLangCodes) {
+            return false
+        }
+
+        // Explicit Hindi HTML attribute or Hindi link label
+        if (attrLang in setOf("hi", "hi-in", "hin", "hindi") || hasHindiLabel) {
+            return true
+        }
+
+        // Accept lowercase "-hi.srt" / "-hi-in.srt" / "-hin.srt" / "-hindi.srt"
+        // (avoids mistaking capitalized ".Hi.srt" Hearing-Impaired English files for Hindi)
+        return when (code) {
+            "hin", "hindi", "hi-in" -> true
+            "hi" -> rawCode == "hi"
+            else -> false
+        }
+    }
+
+    private fun safeUrlDecode(text: String): String {
+        return runCatching { URLDecoder.decode(text, "UTF-8") }.getOrDefault(text)
     }
 
     private fun parseSearchRow(row: Element, searchUrl: String): SubCatRow? {
@@ -748,10 +808,16 @@ class WatchPorn : MainAPI() {
         if (actorMatched) finalScore += 0.18
         if (candidateHasStudio) finalScore += 0.15
 
-        // Prefer English-source translations over other-language sources (e.g. Polish/Turkish copies)
+        // Prioritize native Hindi uploads first, then English-source translations
         when {
+            row.translatedFrom.equals("Hindi", ignoreCase = true) -> finalScore += 0.20
             row.translatedFrom.equals("English", ignoreCase = true) -> finalScore += 0.08
             !row.translatedFrom.isNullOrBlank() -> finalScore -= 0.08
+        }
+
+        // Deprioritize 0-language untranslated entries unless source itself is Hindi
+        if (row.languages == 0 && !row.translatedFrom.equals("Hindi", ignoreCase = true)) {
+            finalScore -= 0.15
         }
 
         // User rating adjustment
@@ -791,32 +857,6 @@ class WatchPorn : MainAPI() {
             }
             else -> "${basePageUrl.substringBeforeLast("/")}/$clean"
         }
-    }
-
-    private fun extractSubtitleLang(
-        subUrl: String,
-        linkText: String,
-        translatedFrom: String?
-    ): String {
-        val fileName = subUrl.substringBefore("?").substringBefore("#").substringAfterLast("/")
-        val codeMatch = Regex(
-            """(?:^|[-_.])([a-z]{2,3}(?:-[a-z0-9]{2,4})?|orig|original)\.(?:srt|vtt)$""",
-            RegexOption.IGNORE_CASE
-        ).find(fileName)
-        val code = codeMatch?.groupValues?.get(1)?.lowercase(Locale.ROOT)
-
-        if (code == "orig" || code == "original") {
-            return translatedFrom?.takeIf { it.isNotBlank() }?.let { "SubtitleCat ($it - Original)" }
-                ?: "SubtitleCat (Original)"
-        }
-        if (code != null && languageMap.containsKey(code)) {
-            return "SubtitleCat (${languageMap[code]})"
-        }
-        if (linkText.isNotBlank() && !linkText.equals("download", ignoreCase = true) && linkText.length <= 30) {
-            return "SubtitleCat (${linkText.trim()})"
-        }
-        return translatedFrom?.takeIf { it.isNotBlank() }?.let { "SubtitleCat ($it)" }
-            ?: "SubtitleCat"
     }
 }
 
