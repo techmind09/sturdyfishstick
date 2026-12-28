@@ -1,4 +1,4 @@
-version = 10
+version = 11
 
 cloudstream {
     description = "HentaiFox - Watch Hentai Anime videos in HD 1080p/720p with Tags, Series, and Random"
