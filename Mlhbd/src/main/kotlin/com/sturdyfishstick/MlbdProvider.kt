@@ -3,6 +3,7 @@ package com.sturdyfishstick
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import java.net.URLEncoder
+import java.net.URLDecoder
 import org.jsoup.nodes.Element
 
 class MlbdProvider : MainAPI() {
@@ -110,7 +111,7 @@ class MlbdProvider : MainAPI() {
             watchUrl = watchIframeSrc,
             downloadLinks = downloadLinks
         )
-        val payloadData = runCatching { AppUtils.toJson(payload) }.getOrElse { payload.encode() }
+        val payloadData = payload.encode()
 
         val recommendations = doc.select("div.srelacionados article a").mapNotNull { a ->
             val img = a.selectFirst("img")
@@ -150,8 +151,7 @@ class MlbdProvider : MainAPI() {
     ): Boolean {
         var emitted = false
 
-        val payload = runCatching { AppUtils.parseJson<PayloadData>(data) }.getOrNull()
-            ?: PayloadData.decode(data)
+        val payload = PayloadData.decode(data)
 
         if (payload != null) {
             payload.watchUrl?.let { watchUrl ->
@@ -314,13 +314,13 @@ class MlbdProvider : MainAPI() {
                 if (!raw.startsWith("MLHBD_PAYLOAD::")) return null
                 val parts = raw.removePrefix("MLHBD_PAYLOAD::").split("::", limit = 2)
                 val watch = parts.getOrNull(0)?.takeIf { it.isNotBlank() }
-                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                    ?.let { URLDecoder.decode(it, "UTF-8") }
                 val links = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
                     ?.split(";")
                     ?.mapNotNull { entry ->
                         val pair = entry.split("|", limit = 2)
-                        val label = pair.getOrNull(0)?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-                        val href = pair.getOrNull(1)?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                        val label = pair.getOrNull(0)?.let { URLDecoder.decode(it, "UTF-8") }
+                        val href = pair.getOrNull(1)?.let { URLDecoder.decode(it, "UTF-8") }
                         if (label != null && href != null) label to href else null
                     }.orEmpty()
                 return PayloadData(watch, links)
