@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 class MlbdProvider : MainAPI() {
     override var mainUrl = "https://mlhbd.xyz"
@@ -219,18 +220,26 @@ class MlbdProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val emittedUrls = ConcurrentHashMap.newKeySet<String>()
         var emitted = false
         val payload = PayloadData.decode(data)
 
+        val safeCallback: suspend (ExtractorLink) -> Unit = { link ->
+            if (link.url.isNotBlank() && emittedUrls.add(link.url)) {
+                emitted = true
+                callback(link)
+            }
+        }
+
         if (payload != null) {
             payload.watchUrl?.let { watchUrl ->
-                if (extractFromWatchUrl(watchUrl, subtitleCallback, callback)) emitted = true
+                if (extractFromWatchUrl(watchUrl, subtitleCallback, safeCallback)) emitted = true
             }
             payload.downloadLinks.forEach { (label, link) ->
-                if (extractFromDownloadLink(label, link, subtitleCallback, callback)) emitted = true
+                if (extractFromDownloadLink(label, link, subtitleCallback, safeCallback)) emitted = true
             }
         } else if (data.isNotBlank()) {
-            if (extractFromWatchUrl(data, subtitleCallback, callback)) emitted = true
+            if (extractFromWatchUrl(data, subtitleCallback, safeCallback)) emitted = true
         }
 
         return emitted
@@ -239,15 +248,15 @@ class MlbdProvider : MainAPI() {
     private suspend fun extractFromWatchUrl(
         watchUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: suspend (ExtractorLink) -> Unit
     ): Boolean {
         var found = false
         val res = runCatching { app.get(watchUrl, referer = "$mainUrl/") }.getOrNull() ?: return false
         val html = res.text
 
-        Extractor.extractAny(watchUrl, "$mainUrl/", {
+        Extractor.extractAny(watchUrl, "$mainUrl/", { link ->
             found = true
-            callback(it)
+            callback(link)
         }, subtitleCallback)
 
         Regex("""https?://[^\s"'<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
@@ -258,7 +267,7 @@ class MlbdProvider : MainAPI() {
                 found = true
                 val quality = if (streamUrl.contains(".m3u8", true)) Qualities.Unknown.value else Qualities.P720.value
                 Extractor.emitLink(
-                    callback = callback,
+                    callback = { callback(it) },
                     name = "$name Stream",
                     url = streamUrl,
                     referer = watchUrl,
@@ -270,7 +279,12 @@ class MlbdProvider : MainAPI() {
         res.document.select("iframe[src], source[src], video[src]").forEach { el ->
             val src = el.attr("src").trim().takeIf { it.isNotBlank() }?.let { fixUrl(it) } ?: return@forEach
             if (src != watchUrl) {
-                val ok = runCatching { loadExtractor(src, watchUrl, subtitleCallback, callback) }.getOrDefault(false)
+                val ok = runCatching {
+                    loadExtractor(src, watchUrl, subtitleCallback) { link ->
+                        found = true
+                        callback(link)
+                    }
+                }.getOrDefault(false)
                 if (ok) found = true
             }
         }
@@ -282,13 +296,19 @@ class MlbdProvider : MainAPI() {
         label: String,
         link: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: suspend (ExtractorLink) -> Unit
     ): Boolean {
-        val isRedirector = link.contains("/links/") || link.contains("mlhbd.sbs/d/")
+        val isRedirector = link.contains("/links/") || link.contains("mlhbd.sbs/d/") || link.contains("dldokan_play=")
         val resolvedUrl = if (isRedirector) {
             val doc = runCatching { app.get(link, referer = "$mainUrl/").document }.getOrNull()
-            doc?.selectFirst("a[href*='drive'], a[href*='gofile'], a[href*='pixeldrain'], a[href*='mega'], a[href*='mediafire'], a[href*='1fichier'], a[href*='streamtape'], a[href*='dood'], a[href*='filemoon'], a[href*='mixdrop'], a[href*='vidoza'], a[href*='buzzheavier'], a[href*='vikingfile'], a[href*='xcloud'], a[href*='dldokan'], a[href*='.mp4'], a[href*='.mkv']")
-                ?.attr("href")
+            doc?.selectFirst(
+                "a[href*='drive'], a[href*='gofile'], a[href*='pixeldrain'], a[href*='mega'], " +
+                    "a[href*='mediafire'], a[href*='1fichier'], a[href*='streamtape'], a[href*='dood'], " +
+                    "a[href*='filemoon'], a[href*='mixdrop'], a[href*='vidoza'], a[href*='buzzheavier'], " +
+                    "a[href*='vikingfile'], a[href*='xcloud'], a[href*='dldokan'], a[href*='r2.dev'], " +
+                    "a[href*='.mp4'], a[href*='.mkv']"
+            )
+                ?.attr("abs:href")
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
                 ?.let { fixUrl(it) }
@@ -297,37 +317,58 @@ class MlbdProvider : MainAPI() {
             link
         }
 
-        val quality = when {
-            label.contains("2160p", true) || label.contains("4k", true) -> Qualities.P2160.value
-            label.contains("1080p", true) -> Qualities.P1080.value
-            label.contains("720p", true) || label.contains("hevc 720p", true) -> Qualities.P720.value
-            label.contains("480p", true) -> Qualities.P480.value
-            else -> Qualities.Unknown.value
-        }
+        val qualityTag = detectQualityLabel(label)
+        val quality = detectQualityValue(label)
+        var emittedFromExtractor = false
 
-        if (resolvedUrl.matches(Regex(""".*\.(mp4|mkv|webm|avi)(\?.*)?$""", RegexOption.IGNORE_CASE))) {
-            Extractor.emitLink(callback, "$name - $label", resolvedUrl, link, quality)
-            return true
-        }
-
-        var customEmitted = false
         runCatching {
-            Extractor.extractAny(resolvedUrl, link, {
-                customEmitted = true
-                callback(it)
+            Extractor.extractAny(resolvedUrl, link, { extractorLink ->
+                emittedFromExtractor = true
+                val taggedName = if (qualityTag.isNotBlank() && !extractorLink.name.contains(qualityTag, true)) {
+                    "${extractorLink.name} [$qualityTag]"
+                } else {
+                    extractorLink.name
+                }
+                callback(
+                    newExtractorLink(
+                        source = extractorLink.source,
+                        name = taggedName,
+                        url = extractorLink.url,
+                        type = extractorLink.type
+                    ) {
+                        this.referer = extractorLink.referer
+                        this.quality = if (extractorLink.quality != Qualities.Unknown.value) extractorLink.quality else quality
+                        this.headers = extractorLink.headers
+                    }
+                )
             }, subtitleCallback)
         }
-        if (customEmitted) return true
+        if (emittedFromExtractor) return true
 
         val extracted = runCatching {
-            loadExtractor(resolvedUrl, link, subtitleCallback, callback)
+            loadExtractor(resolvedUrl, link, subtitleCallback) { extractorLink ->
+                emittedFromExtractor = true
+                callback(extractorLink)
+            }
         }.getOrDefault(false)
 
-        if (!extracted) {
-            Extractor.emitLink(callback, "$name - $label", resolvedUrl, mainUrl, quality)
-        }
+        return emittedFromExtractor || extracted
+    }
 
-        return true
+    private fun detectQualityLabel(label: String): String = when {
+        label.contains("2160p", true) || label.contains("4k", true) -> "4K"
+        label.contains("1080p", true) -> "1080p"
+        label.contains("720p", true) || label.contains("hevc 720p", true) -> "720p"
+        label.contains("480p", true) -> "480p"
+        else -> ""
+    }
+
+    private fun detectQualityValue(label: String): Int = when {
+        label.contains("2160p", true) || label.contains("4k", true) -> Qualities.P2160.value
+        label.contains("1080p", true) -> Qualities.P1080.value
+        label.contains("720p", true) || label.contains("hevc 720p", true) -> Qualities.P720.value
+        label.contains("480p", true) -> Qualities.P480.value
+        else -> Qualities.Unknown.value
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
