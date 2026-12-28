@@ -2,8 +2,8 @@ package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
-import java.net.URLEncoder
 import java.net.URLDecoder
+import java.net.URLEncoder
 import org.jsoup.nodes.Element
 
 class MlbdProvider : MainAPI() {
@@ -60,11 +60,11 @@ class MlbdProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse {
         val doc = app.get(url).document
 
-        val title = doc.selectFirst("div.sheader div.data h1")?.text()?.trim()
+        val title = doc.selectFirst("div.sheader div.data h1, div.filmsoo-dl-movie-title h2, h1.entry-title")?.text()?.trim()
             ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.substringBefore(" - ")?.trim()
             ?: "Unknown"
 
-        val poster = doc.selectFirst("div.sheader div.poster img")?.let {
+        val poster = doc.selectFirst("div.sheader div.poster img, img.custom-logo")?.let {
             it.attr("data-src").ifBlank { it.attr("src") }
         } ?: doc.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
 
@@ -79,9 +79,36 @@ class MlbdProvider : MainAPI() {
         val tags = doc.select("div.sheader div.sgeneros a").map { it.text().trim() }
             .filter { it.isNotBlank() }
 
-        val plot = doc.selectFirst("div#info div.wp-content")?.ownText()?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
+        val castActors = doc.select("div#cast div.persons div.person[itemprop=actor]").mapNotNull { person ->
+            val actorName = person.selectFirst("div.data div.name a, meta[itemprop=name]")
+                ?.let { if (it.hasAttr("content")) it.attr("content") else it.text() }
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+
+            val role = person.selectFirst("div.data div.caracter")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            val avatar = person.selectFirst("div.img img")?.let { img ->
+                img.attr("data-src").ifBlank { img.attr("src") }
+            }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+
+            ActorData(
+                actor = Actor(actorName, avatar),
+                role = role
+            )
+        }
+
+        val directorName = doc.selectFirst("div#cast div.person[itemprop=director] div.data div.name a")?.text()?.trim()
+
+        val plot = buildString {
+            val own = doc.selectFirst("div#info div.wp-content")?.ownText()?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
+            if (!own.isNullOrBlank()) append(own)
+            if (!directorName.isNullOrBlank()) {
+                if (isNotEmpty()) append("\n\n")
+                append("Director: $directorName")
+            }
+        }.takeIf { it.isNotBlank() }
 
         val isSeries = title.contains(Regex("""\bS\d{1,2}\b|Season|Episode|EP\d+""", RegexOption.IGNORE_CASE)) ||
             doc.selectFirst("div#seasons, ul.episodios") != null
@@ -90,7 +117,7 @@ class MlbdProvider : MainAPI() {
             it.attr("data-src").ifBlank { it.attr("src") }
         }?.let { fixUrl(it) }
 
-        val downloadLinks = doc.select("div#download a[href]").mapNotNull { anchor ->
+        val dooplayDownloadLinks = doc.select("div#download a[href]").mapNotNull { anchor ->
             val href = anchor.attr("href").trim()
             if (href.isBlank() || href.startsWith("javascript:")) return@mapNotNull null
 
@@ -105,7 +132,25 @@ class MlbdProvider : MainAPI() {
                 .joinToString(" ")
 
             label to fixUrl(href)
-        }.distinctBy { it.second }
+        }
+
+        val filmsooDownloadLinks = doc.select("div.filmsoo-dl-panel div.filmsoo-dl-item").mapNotNull { item ->
+            val anchor = item.selectFirst("a.filmsoo-dl-action[href], a[href]") ?: return@mapNotNull null
+            val href = anchor.attr("href").trim()
+            if (href.isBlank() || href.startsWith("javascript:")) return@mapNotNull null
+
+            val quality = item.selectFirst("div.filmsoo-dl-quality")?.text()?.trim().orEmpty()
+            val actionText = anchor.selectFirst(".filmsoo-dl-action-text")?.text()?.trim()
+                ?: anchor.text().trim().ifBlank { "Download" }
+
+            val label = listOf(actionText, quality)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+
+            label to fixUrl(href)
+        }
+
+        val downloadLinks = (dooplayDownloadLinks + filmsooDownloadLinks).distinctBy { it.second }
 
         val payload = PayloadData(
             watchUrl = watchIframeSrc,
@@ -129,6 +174,7 @@ class MlbdProvider : MainAPI() {
                 this.plot = plot
                 this.tags = tags
                 this.duration = duration
+                this.actors = castActors
                 this.recommendations = recommendations
             }
         } else {
@@ -138,6 +184,7 @@ class MlbdProvider : MainAPI() {
                 this.plot = plot
                 this.tags = tags
                 this.duration = duration
+                this.actors = castActors
                 this.recommendations = recommendations
             }
         }
@@ -212,7 +259,8 @@ class MlbdProvider : MainAPI() {
         link: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val resolvedUrl = if (link.startsWith("$mainUrl/links/")) {
+        val isRedirector = link.contains("/links/") || link.contains("mlhbd.sbs/d/")
+        val resolvedUrl = if (isRedirector) {
             val doc = runCatching { app.get(link, referer = "$mainUrl/").document }.getOrNull()
             doc?.selectFirst("a[href*='drive'], a[href*='gofile'], a[href*='pixeldrain'], a[href*='mega'], a[href*='mediafire'], a[href*='1fichier'], a[href*='streamtape'], a[href*='dood'], a[href*='filemoon'], a[href*='mixdrop'], a[href*='vidoza'], a[href*='.mp4'], a[href*='.mkv']")
                 ?.attr("href")
@@ -225,7 +273,7 @@ class MlbdProvider : MainAPI() {
         val quality = when {
             label.contains("2160p", true) || label.contains("4k", true) -> Qualities.P2160.value
             label.contains("1080p", true) -> Qualities.P1080.value
-            label.contains("720p", true) -> Qualities.P720.value
+            label.contains("720p", true) || label.contains("hevc 720p", true) -> Qualities.P720.value
             label.contains("480p", true) -> Qualities.P480.value
             else -> Qualities.Unknown.value
         }
