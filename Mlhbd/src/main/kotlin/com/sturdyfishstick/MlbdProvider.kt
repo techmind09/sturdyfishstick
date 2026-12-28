@@ -86,14 +86,13 @@ class MlbdProvider : MainAPI() {
                 ?.takeIf { it.isNotBlank() }
                 ?: return@mapNotNull null
 
-            val role = person.selectFirst("div.data div.caracter")?.text()?.trim()?.takeIf { it.isNotBlank() }
             val avatar = person.selectFirst("div.img img")?.let { img ->
                 img.attr("data-src").ifBlank { img.attr("src") }
             }?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
 
             ActorData(
                 actor = Actor(actorName, avatar),
-                role = role
+                role = ActorRole.Supporting
             )
         }
 
