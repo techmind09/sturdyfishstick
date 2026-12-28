@@ -7,6 +7,7 @@ import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class MlbdProvider : MainAPI() {
     override var mainUrl = "https://mlhbd.xyz"
@@ -221,41 +222,41 @@ class MlbdProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val emittedUrls = ConcurrentHashMap.newKeySet<String>()
-        var emitted = false
+        val emittedCount = AtomicInteger(0)
         val payload = PayloadData.decode(data)
 
-        val safeCallback: suspend (ExtractorLink) -> Unit = { link ->
+        val safeCallback: (ExtractorLink) -> Unit = { link ->
             if (link.url.isNotBlank() && emittedUrls.add(link.url)) {
-                emitted = true
+                emittedCount.incrementAndGet()
                 callback(link)
             }
         }
 
         if (payload != null) {
             payload.watchUrl?.let { watchUrl ->
-                if (extractFromWatchUrl(watchUrl, subtitleCallback, safeCallback)) emitted = true
+                extractFromWatchUrl(watchUrl, subtitleCallback, safeCallback)
             }
             payload.downloadLinks.forEach { (label, link) ->
-                if (extractFromDownloadLink(label, link, subtitleCallback, safeCallback)) emitted = true
+                extractFromDownloadLink(label, link, subtitleCallback, safeCallback)
             }
         } else if (data.isNotBlank()) {
-            if (extractFromWatchUrl(data, subtitleCallback, safeCallback)) emitted = true
+            extractFromWatchUrl(data, subtitleCallback, safeCallback)
         }
 
-        return emitted
+        return emittedCount.get() > 0
     }
 
     private suspend fun extractFromWatchUrl(
         watchUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: suspend (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit
     ): Boolean {
-        var found = false
+        val foundCount = AtomicInteger(0)
         val res = runCatching { app.get(watchUrl, referer = "$mainUrl/") }.getOrNull() ?: return false
         val html = res.text
 
         Extractor.extractAny(watchUrl, "$mainUrl/", { link ->
-            found = true
+            foundCount.incrementAndGet()
             callback(link)
         }, subtitleCallback)
 
@@ -264,10 +265,12 @@ class MlbdProvider : MainAPI() {
             .map { it.value.replace("\\/", "/") }
             .distinct()
             .forEach { streamUrl ->
-                found = true
                 val quality = if (streamUrl.contains(".m3u8", true)) Qualities.Unknown.value else Qualities.P720.value
                 Extractor.emitLink(
-                    callback = { callback(it) },
+                    callback = { link ->
+                        foundCount.incrementAndGet()
+                        callback(link)
+                    },
                     name = "$name Stream",
                     url = streamUrl,
                     referer = watchUrl,
@@ -281,22 +284,22 @@ class MlbdProvider : MainAPI() {
             if (src != watchUrl) {
                 val ok = runCatching {
                     loadExtractor(src, watchUrl, subtitleCallback) { link ->
-                        found = true
+                        foundCount.incrementAndGet()
                         callback(link)
                     }
                 }.getOrDefault(false)
-                if (ok) found = true
+                if (ok) foundCount.incrementAndGet()
             }
         }
 
-        return found
+        return foundCount.get() > 0
     }
 
     private suspend fun extractFromDownloadLink(
         label: String,
         link: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: suspend (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit
     ): Boolean {
         val isRedirector = link.contains("/links/") || link.contains("mlhbd.sbs/d/") || link.contains("dldokan_play=")
         val resolvedUrl = if (isRedirector) {
@@ -319,11 +322,11 @@ class MlbdProvider : MainAPI() {
 
         val qualityTag = detectQualityLabel(label)
         val quality = detectQualityValue(label)
-        var emittedFromExtractor = false
+        val emittedCount = AtomicInteger(0)
 
         runCatching {
             Extractor.extractAny(resolvedUrl, link, { extractorLink ->
-                emittedFromExtractor = true
+                emittedCount.incrementAndGet()
                 val taggedName = if (qualityTag.isNotBlank() && !extractorLink.name.contains(qualityTag, true)) {
                     "${extractorLink.name} [$qualityTag]"
                 } else {
@@ -343,16 +346,16 @@ class MlbdProvider : MainAPI() {
                 )
             }, subtitleCallback)
         }
-        if (emittedFromExtractor) return true
+        if (emittedCount.get() > 0) return true
 
         val extracted = runCatching {
             loadExtractor(resolvedUrl, link, subtitleCallback) { extractorLink ->
-                emittedFromExtractor = true
+                emittedCount.incrementAndGet()
                 callback(extractorLink)
             }
         }.getOrDefault(false)
 
-        return emittedFromExtractor || extracted
+        return emittedCount.get() > 0 || extracted
     }
 
     private fun detectQualityLabel(label: String): String = when {
