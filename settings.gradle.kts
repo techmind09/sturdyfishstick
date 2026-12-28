@@ -19,6 +19,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "sturdyfishstick"
 
+include(":MlbdProvider")
 include(":Hentai")
 include(":RetroTube")
 include(":APornVideos")
