@@ -233,7 +233,7 @@ class HentaiFoxProvider : MainAPI() {
         }
     }
 
-    private fun loadCollection(fixedUrl: String, doc: Document): LoadResponse? {
+    private suspend fun loadCollection(fixedUrl: String, doc: Document): LoadResponse? {
         val videoElements = doc.select("div.sub_overview a.a_item")
             .filter { it.attr("href").contains("/video/", ignoreCase = true) }
             .distinctBy { fixUrl(it.attr("href").trim()) }
@@ -364,3 +364,4 @@ class HentaiFoxProvider : MainAPI() {
         }
     }
 }
+
