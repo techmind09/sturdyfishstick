@@ -1,6 +1,7 @@
 package com.sturdyfishstick
 
 import android.util.Base64
+import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.Jsoup
@@ -19,6 +20,7 @@ class HentaiFoxProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.NSFW)
 
     companion object {
+        private const val TAG = "HentaiFox"
         private const val NH_ORIGIN = "https://nhplayer.com"
         private const val NH_REFERER = "https://nhplayer.com/"
         private const val USER_AGENT =
@@ -308,10 +310,26 @@ class HentaiFoxProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val fixedUrl = fixUrl(url)
-        val response = app.get(fixedUrl, headers = requestHeaders)
+        val response = runCatching {
+            app.get(fixedUrl, headers = requestHeaders, allowRedirects = true)
+        }.onFailure {
+            Log.e(TAG, "load() GET failed for $fixedUrl: ${it.message}", it)
+        }.getOrNull() ?: return null
+
         val pageUrl = response.url.ifBlank { fixedUrl }
-        val doc = response.document
-        val normalizedHtml = normalizeEscapedText(response.text)
+        val rawHtml = response.text
+        val doc = runCatching { response.document }.getOrElse { Jsoup.parse(rawHtml, pageUrl) }
+        val normalizedHtml = normalizeEscapedText(rawHtml)
+
+        Log.d(
+            TAG,
+            "load() code=${response.code} url=$pageUrl len=${rawHtml.length} cf=${rawHtml.contains("Just a moment", ignoreCase = true)}"
+        )
+
+        if (response.code !in 200..299) {
+            Log.e(TAG, "load() bad HTTP status ${response.code} for $pageUrl")
+            return null
+        }
 
         if (pageUrl.contains("/series/", ignoreCase = true)) {
             return loadCollection(pageUrl, doc)
@@ -322,10 +340,21 @@ class HentaiFoxProvider : MainAPI() {
             ?.substringBefore(" - HentaiFox")
             ?.trim()
             ?.takeIf { it.isNotBlank() }
-            ?: doc.selectFirst("h1")?.text()?.trim()
-            ?: return null
+            ?: doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: doc.title()
+                .substringBefore(" | HentaiFox")
+                .substringBefore(" - HentaiFox")
+                .trim()
+                .takeIf { it.isNotBlank() }
+            ?: extractVideoSlug(pageUrl)?.replace('-', ' ')
+                ?.replaceFirstChar { it.uppercase() }
+            ?: run {
+                Log.e(TAG, "load() title missing for $pageUrl")
+                return null
+            }
 
         val poster = extractPagePoster(doc, pageUrl, normalizedHtml)
+        Log.d(TAG, "load() title=$title poster=$poster")
 
         val description = doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
             ?.takeIf { it.isNotBlank() }
@@ -346,17 +375,27 @@ class HentaiFoxProvider : MainAPI() {
     }
 
     private suspend fun loadCollection(fixedUrl: String, doc: Document): LoadResponse? {
-        val videoElements = doc.select("div.sub_overview a.a_item")
+        val primary = doc.select("div.sub_overview a.a_item")
             .filter { it.attr("href").contains("/video/", ignoreCase = true) }
-            .distinctBy { fixUrl(it.attr("href").trim()) }
+
+        val videoElements = (if (primary.isNotEmpty()) {
+            primary
+        } else {
+            doc.select("a[href*=/video/]").filterNot { it.isNavOrFooter() }
+        }).distinctBy { fixUrl(it.attr("href").trim()) }
+
+        Log.d(TAG, "loadCollection() url=$fixedUrl primary=${primary.size} total=${videoElements.size}")
 
         val episodes = videoElements.mapIndexedNotNull { index, el ->
             val rawHref = el.attr("href").trim()
             if (rawHref.isBlank()) return@mapIndexedNotNull null
 
             val epUrl = fixUrl(rawHref)
-            val epTitle = el.selectFirst("div.video_title")?.text()?.trim()
-                ?.takeIf { it.isNotBlank() } ?: "Episode ${index + 1}"
+            val epTitle = el.selectFirst("div.video_title, h2, h3, span")?.text()?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: el.text().trim().takeIf { it.isNotBlank() }
+                ?: el.attr("title").trim().takeIf { it.isNotBlank() }
+                ?: "Episode ${index + 1}"
             val epPoster = el.selectFirst("div.video_cover img, img")
                 ?.extractImageUrl(epUrl)
                 ?: coverUrlFromSlug(epUrl)
@@ -368,7 +407,10 @@ class HentaiFoxProvider : MainAPI() {
             }
         }
 
-        if (episodes.isEmpty()) return null
+        if (episodes.isEmpty()) {
+            Log.e(TAG, "loadCollection() 0 episodes found on $fixedUrl")
+            return null
+        }
 
         val rawTitle = doc.selectFirst("h1")?.text()?.trim()
             ?.takeIf { it.isNotBlank() }
@@ -377,6 +419,11 @@ class HentaiFoxProvider : MainAPI() {
                 ?.substringBefore(" - HentaiFox")
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
+            ?: doc.title()
+                .substringBefore(" | HentaiFox")
+                .substringBefore(" - HentaiFox")
+                .trim()
+                .takeIf { it.isNotBlank() }
             ?: fixedUrl.trimEnd('/').substringAfterLast('/')
                 .replace('-', ' ')
                 .replaceFirstChar { it.uppercase() }
@@ -407,11 +454,17 @@ class HentaiFoxProvider : MainAPI() {
 
         val response = runCatching {
             app.get(fixedUrl, headers = requestHeaders, allowRedirects = true)
+        }.onFailure {
+            Log.e(TAG, "loadLinks() GET failed for $fixedUrl: ${it.message}", it)
         }.getOrNull() ?: return false
 
         val pageUrl = response.url.ifBlank { fixedUrl }
-        val doc = runCatching { response.document }.getOrElse { Jsoup.parse(response.text, pageUrl) }
-        val normalizedHtml = normalizeEscapedText(response.text)
+        val rawHtml = response.text
+        Log.d(TAG, "loadLinks() code=${response.code} url=$pageUrl len=${rawHtml.length}")
+        if (response.code !in 200..299) return false
+
+        val doc = runCatching { response.document }.getOrElse { Jsoup.parse(rawHtml, pageUrl) }
+        val normalizedHtml = normalizeEscapedText(rawHtml)
 
         return scanHostPage(
             pageUrl = pageUrl,
@@ -492,6 +545,10 @@ class HentaiFoxProvider : MainAPI() {
             }
         }
 
+        if (nhCandidates.isNotEmpty()) {
+            Log.d(TAG, "scanHostPage() nhCandidates=${nhCandidates.distinct()}")
+        }
+
         for (nhUrl in nhCandidates.distinct()) {
             if (!seenPages.add(nhUrl)) continue
             val ok = if (nhUrl.contains("/player.php", ignoreCase = true)) {
@@ -506,20 +563,22 @@ class HentaiFoxProvider : MainAPI() {
 
         // 3) Base64 / atob() candidates on HentaiFox page
         val hostBase64Candidates = mutableListOf<MediaCandidate>()
-        collectBase64Candidates(
-            text = normalizedHtml,
-            baseUrl = pageUrl,
-            pageReferer = pageUrl,
-            labelPrefix = name,
-            allowNhRecursion = true,
-            outCandidates = hostBase64Candidates,
-            seenPages = seenPages,
-            seenLinks = seenLinks,
-            seenSubs = seenSubs,
-            subtitleCallback = subtitleCallback,
-            callback = callback
-        )?.let { if (it) found = true }
-        if (found) return true
+        if (collectBase64Candidates(
+                text = normalizedHtml,
+                baseUrl = pageUrl,
+                pageReferer = pageUrl,
+                labelPrefix = name,
+                allowNhRecursion = true,
+                outCandidates = hostBase64Candidates,
+                seenPages = seenPages,
+                seenLinks = seenLinks,
+                seenSubs = seenSubs,
+                subtitleCallback = subtitleCallback,
+                callback = callback
+            ) == true
+        ) {
+            return true
+        }
 
         // 4) Other iframes (+ 1-hop same-origin wrapper)
         val mainHost = runCatching { URI(mainUrl).host.lowercase() }.getOrNull().orEmpty()
@@ -618,9 +677,13 @@ class HentaiFoxProvider : MainAPI() {
 
         val response = runCatching {
             app.get(embedUrl, headers = embedHeaders, allowRedirects = true)
+        }.onFailure {
+            Log.e(TAG, "nhEmbed GET failed for $embedUrl: ${it.message}", it)
         }.getOrNull() ?: return false
 
         val finalUrl = response.url.ifBlank { embedUrl }
+        Log.d(TAG, "nhEmbed code=${response.code} url=$finalUrl len=${response.text.length}")
+
         if (finalUrl.contains("/player.php", ignoreCase = true) && seenPages.add(finalUrl)) {
             if (resolveNHPlayerPhp(finalUrl, embedUrl, seenLinks, seenSubs, subtitleCallback, callback)) {
                 return true
@@ -707,19 +770,22 @@ class HentaiFoxProvider : MainAPI() {
             seenSubs = seenSubs,
             subtitleCallback = subtitleCallback
         )
-        collectBase64Candidates(
-            text = normalizedHtml,
-            baseUrl = finalUrl,
-            pageReferer = finalUrl,
-            labelPrefix = "$name - NHPlayer",
-            allowNhRecursion = true,
-            outCandidates = candidates,
-            seenPages = seenPages,
-            seenLinks = seenLinks,
-            seenSubs = seenSubs,
-            subtitleCallback = subtitleCallback,
-            callback = callback
-        )?.let { if (it) return true }
+        if (collectBase64Candidates(
+                text = normalizedHtml,
+                baseUrl = finalUrl,
+                pageReferer = finalUrl,
+                labelPrefix = "$name - NHPlayer",
+                allowNhRecursion = true,
+                outCandidates = candidates,
+                seenPages = seenPages,
+                seenLinks = seenLinks,
+                seenSubs = seenSubs,
+                subtitleCallback = subtitleCallback,
+                callback = callback
+            ) == true
+        ) {
+            return true
+        }
 
         return emitBestCandidates(
             candidates = candidates,
@@ -763,7 +829,14 @@ class HentaiFoxProvider : MainAPI() {
         var effectivePlayerUrl = playerUrl
         val response = runCatching {
             app.get(playerUrl, headers = playerHeaders, allowRedirects = true)
+        }.onFailure {
+            Log.e(TAG, "player.php GET failed for $playerUrl: ${it.message}", it)
         }.getOrNull()
+
+        Log.d(
+            TAG,
+            "player.php code=${response?.code} url=${response?.url} len=${response?.text?.length}"
+        )
 
         if (response != null && response.code in 200..299) {
             effectivePlayerUrl = response.url.ifBlank { playerUrl }
@@ -823,7 +896,8 @@ class HentaiFoxProvider : MainAPI() {
         )
     }
 
-    private suspend fun collectPageMediaCandidates(        baseUrl: String,
+    private suspend fun collectPageMediaCandidates(
+        baseUrl: String,
         doc: Document,
         normalizedHtml: String,
         labelPrefix: String,
@@ -1080,6 +1154,7 @@ class HentaiFoxProvider : MainAPI() {
                 )
             )
 
+        Log.d(TAG, "emitBestCandidates() count=${deduped.size}")
         if (deduped.isEmpty()) return false
 
         val nonRejected = mutableListOf<MediaCandidate>()
@@ -1091,6 +1166,7 @@ class HentaiFoxProvider : MainAPI() {
                 is ProbeResult.Ok -> {
                     if (seenLinks.add(result.finalUrl)) {
                         seenLinks.add(cand.url)
+                        Log.d(TAG, "emit VERIFIED url=${result.finalUrl} ref=${result.referer}")
                         emitLink(
                             url = result.finalUrl,
                             label = cand.label,
@@ -1105,7 +1181,7 @@ class HentaiFoxProvider : MainAPI() {
                     }
                 }
                 ProbeResult.RejectNonMedia -> {
-                    // Server confirmed this URL returns HTML/CSS/JS/image, skip it
+                    Log.d(TAG, "reject NON-MEDIA url=${cand.url}")
                 }
                 ProbeResult.Failed -> {
                     nonRejected.add(cand)
@@ -1119,6 +1195,7 @@ class HentaiFoxProvider : MainAPI() {
         var emittedFallback = false
         for (cand in nonRejected.take(2)) {
             if (!seenLinks.add(cand.url)) continue
+            Log.d(TAG, "emit FALLBACK url=${cand.url}")
             val isM3u8 = cand.forceM3u8 ||
                 cand.url.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
                 cand.url.contains(".m3u8", ignoreCase = true)
@@ -1187,6 +1264,7 @@ class HentaiFoxProvider : MainAPI() {
             val code = resp.code
             val finalUrl = resp.url.ifBlank { cand.url }
             val ct = resp.headers["Content-Type"].orEmpty().lowercase()
+            Log.d(TAG, "probe(HEAD) code=$code ct=$ct url=${cand.url} ref=$ref")
             runCatching { resp.okhttpResponse.close() }
 
             if (code in 200..299) {
@@ -1198,13 +1276,14 @@ class HentaiFoxProvider : MainAPI() {
         }
 
         // Pass 2: Range GET fallback (in case CDN blocks HEAD or signs GET-only)
-        for ((ref, hdrs) in profiles.take(3)) {
+        for ((ref, hdrs) in profiles) {
             val resp = runCatching {
                 app.get(cand.url, headers = hdrs + ("Range" to "bytes=0-1"), allowRedirects = true)
             }.getOrNull() ?: continue
             val code = resp.code
             val finalUrl = resp.url.ifBlank { cand.url }
             val ct = resp.headers["Content-Type"].orEmpty().lowercase()
+            Log.d(TAG, "probe(GET) code=$code ct=$ct url=${cand.url} ref=$ref")
             runCatching { resp.okhttpResponse.close() }
 
             if (code == 200 || code == 206) {
