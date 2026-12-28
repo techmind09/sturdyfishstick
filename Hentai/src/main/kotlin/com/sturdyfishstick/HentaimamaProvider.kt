@@ -134,13 +134,18 @@ class HentaimamaProvider : MainAPI() {
                 "Referer" to "$mainUrl/"
             )
             val parsed = try {
-                val raw = app.get(ajaxUrl, headers = headers).text
-                val json = JSONObject(raw)
-                val html = json.optString("html", "")
-                val hasNext = json.optBoolean("has_next", false) && page < 10
-                val doc = Jsoup.parseBodyFragment(html, mainUrl)
-                val items = parseGridElements(doc.select("article.item"))
-                Pair(items, hasNext)
+                val raw = app.get(ajaxUrl, headers = headers).text.trim()
+                if (raw.startsWith("{")) {
+                    val json = JSONObject(raw)
+                    val html = json.optString("html", "")
+                    val hasNext = json.optBoolean("has_next", false) && page < 10
+                    val doc = Jsoup.parseBodyFragment(html, mainUrl)
+                    val items = parseAnyCards(doc)
+                    Pair(items, hasNext)
+                } else {
+                    val doc = Jsoup.parseBodyFragment(raw, mainUrl)
+                    Pair(parseAnyCards(doc), false)
+                }
             } catch (_: Exception) {
                 null
             }
@@ -149,22 +154,16 @@ class HentaimamaProvider : MainAPI() {
                 return newHomePageResponse(HomePageList(request.name, parsed.first), parsed.second)
             }
 
-            // Fallback to HTML if AJAX fails on page 1
-            if (page == 1) {
-                val fallbackUrl = when {
-                    dataUrl.contains("tab=3d") -> "$mainUrl/genre/3d/"
-                    dataUrl.contains("tab=uncensored") -> "$mainUrl/genre/uncensored/"
-                    else -> "$mainUrl/"
-                }
-                val doc = app.get(fallbackUrl, headers = baseHeaders).document
-                val cards = doc.select(".dt-rat-grid article.item")
-                    .ifEmpty { doc.select(".items article.item") }
-                val items = parseGridElements(cards)
-                val hasNext = hasNextPage(doc)
-                return newHomePageResponse(HomePageList(request.name, items), hasNext)
+            // Fallback to HTML page
+            val fallbackUrl = when {
+                dataUrl.contains("tab=3d") -> "$mainUrl/genre/3d/"
+                dataUrl.contains("tab=uncensored") -> "$mainUrl/genre/uncensored/"
+                else -> "$mainUrl/"
             }
-
-            return newHomePageResponse(HomePageList(request.name, emptyList()), false)
+            val pageFallback = if (page <= 1) fallbackUrl else "${fallbackUrl.trimEnd('/')}/page/$page/"
+            val doc = app.get(pageFallback, headers = baseHeaders).document
+            val items = parseAnyCards(doc)
+            return newHomePageResponse(HomePageList(request.name, items), hasNextPage(doc))
         }
 
         // 2. Standard WordPress / DooPlay archive & genre pages
@@ -174,28 +173,65 @@ class HentaimamaProvider : MainAPI() {
             "${dataUrl.trimEnd('/')}/page/$page/"
         }
 
-        val doc = app.get(pageUrl, headers = baseHeaders).document
-        val items = LinkedHashMap<String, SearchResponse>()
+        val doc = app.get(
+            pageUrl,
+            headers = baseHeaders + mapOf("Referer" to "$mainUrl/")
+        ).document
 
-        val gridCandidates = doc.select(".dt-rat-grid article.item")
-            .ifEmpty { doc.select(".content .items article.item, article.item") }
-            .filter { el -> el.parents().none { it.id() == "slider-master" } }
+        val items = parseAnyCards(doc)
+        return newHomePageResponse(
+            HomePageList(request.name, items),
+            hasNextPage(doc) && items.isNotEmpty()
+        )
+    }
 
-        for (card in parseGridElements(gridCandidates)) {
-            items.putIfAbsent(card.url, card)
+    /**
+     * Universal card parser for Hentaimama homepage, /genre/, /hentai-series/, and /recent-episodes/
+     */
+    private suspend fun parseAnyCards(doc: Document): List<SearchResponse> {
+        val results = LinkedHashMap<String, SearchResponse>()
+
+        // 1. Standard grid cards (article.item) — slider ko chhodkar
+        val gridCards = doc.select("article.item, .items article, .dt-rat-grid article")
+            .filter { el ->
+                el.parents().none { it.id() == "slider-master" } &&
+                    !el.hasClass("dt-ad-native") &&
+                    el.selectFirst(".dt-ad-native-box, .tag-ad") == null
+            }
+
+        for (item in parseGridElements(gridCards)) {
+            results.putIfAbsent(item.url, item)
         }
 
-        // Support list-style widgets if used on /recent-episodes/
-        if (items.isEmpty()) {
-            for (card in parsePopElements(doc.select(".dt-pop-list .dt-pop-item"))) {
-                items.putIfAbsent(card.url, card)
+        // 2. Pop-list cards (.dt-pop-item)
+        if (results.isEmpty()) {
+            for (item in parsePopElements(doc.select(".dt-pop-list .dt-pop-item, .dt-pop-item"))) {
+                results.putIfAbsent(item.url, item)
             }
         }
 
-        return newHomePageResponse(
-            HomePageList(request.name, items.values.toList()),
-            hasNextPage(doc)
-        )
+        // 3. Broad fallback: kisi bhi content link (/tvshows/ ya /episodes/) ke andar image + title
+        if (results.isEmpty()) {
+            for (a in doc.select("a[href*='/tvshows/'], a[href*='/episodes/']")) {
+                val href = fixUrlNull(a.attr("href")) ?: continue
+                if (isAdUrl(href)) continue
+                val img = a.selectFirst("img") ?: a.parent()?.selectFirst("img") ?: continue
+                val poster = img.getPosterUrl()
+                val title = img.attr("alt").trim()
+                    .ifBlank { a.attr("title").trim() }
+                    .ifBlank { a.text().trim() }
+                if (title.isBlank() || title.equals("All", true) || title.equals("See all", true)) continue
+
+                results.putIfAbsent(
+                    href,
+                    newTvSeriesSearchResponse(cleanSeriesTitle(title), href, TvType.NSFW) {
+                        this.posterUrl = poster
+                    }
+                )
+            }
+        }
+
+        return results.values.toList()
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> {
@@ -208,7 +244,6 @@ class HentaimamaProvider : MainAPI() {
             val apiResult = fetchDooPlaySearchJson(encoded, nonce)
             if (apiResult != null) return apiResult
 
-            // Retry once with a refreshed nonce
             val freshNonce = getSearchNonce(forceRefresh = true)
             if (!freshNonce.isNullOrBlank() && freshNonce != nonce) {
                 val retryResult = fetchDooPlaySearchJson(encoded, freshNonce)
@@ -230,27 +265,19 @@ class HentaimamaProvider : MainAPI() {
         try {
             val doc = app.get(searchUrl, headers = baseHeaders).document
 
-            // Standard DooPlay search layout (.result-item)
             for (el in doc.select(".result-item")) {
                 val item = parseResultItem(el) ?: continue
                 results.putIfAbsent(item.url, item)
             }
 
-            // Grid layout fallback (article.item)
-            for (item in parseGridElements(doc.select(".items article.item, article.item"))) {
-                results.putIfAbsent(item.url, item)
-            }
-
-            // Custom list layout fallback (.dt-pop-item)
             if (results.isEmpty()) {
-                for (item in parsePopElements(doc.select(".dt-pop-item"))) {
+                for (item in parseAnyCards(doc)) {
                     results.putIfAbsent(item.url, item)
                 }
             }
         } catch (_: Exception) {
         }
 
-        // Fallback to live JSON search if HTML returned nothing
         if (results.isEmpty()) {
             val nonce = getSearchNonce(forceRefresh = false)
             if (!nonce.isNullOrBlank()) {
@@ -272,7 +299,6 @@ class HentaimamaProvider : MainAPI() {
 
         val isEpisodePage = fixedUrl.contains("/episodes/")
 
-        // Title extraction
         val rawTitle = doc.selectFirst("h1.epih1")?.text()?.trim()
             ?.ifBlank { null }
             ?: doc.selectFirst(".data h1, .sheader .data h1")?.text()?.trim()?.ifBlank { null }
@@ -283,7 +309,6 @@ class HentaimamaProvider : MainAPI() {
 
         val title = cleanSeriesTitle(rawTitle)
 
-        // Poster & backdrop
         val poster = doc.selectFirst(".episode-series-img img")?.getPosterUrl()
             ?: doc.selectFirst(".sheader .poster img, .poster img")?.getPosterUrl()
             ?: fixUrlNull(doc.selectFirst("meta[property=og:image]")?.attr("content"))
@@ -293,13 +318,11 @@ class HentaimamaProvider : MainAPI() {
             ?: doc.selectFirst(".galeria .g-item img")?.getPosterUrl()
             ?: poster
 
-        // Rating
         val ratingText = doc.selectFirst(".dt_rating_vgs")?.text()?.trim()
             ?: doc.selectFirst(".starstruck-main")?.attr("data-rating")?.trim()
             ?: doc.selectFirst(".rating")?.text()?.trim()
         val parsedScore = extractRatingString(ratingText)?.let { Score.from10(it) }
 
-        // Genres / tags & studio
         val tagsList = mutableListOf<String>()
         for (g in doc.select(".ep-genres a, .sgeneros a")) {
             val tag = g.text().trim()
@@ -310,24 +333,20 @@ class HentaimamaProvider : MainAPI() {
             tagsList.add(studio)
         }
 
-        // Release year
         val airedText = extractMetaField(doc, "Aired")
             ?: doc.selectFirst(".data .extra .date, .date")?.text()
             ?: doc.selectFirst(".dt-se-date")?.text()
         val year = YEAR_REGEX.find(airedText ?: "")?.value?.toIntOrNull()
             ?: YEAR_REGEX.find(rawHtml.substringBefore("</head>"))?.value?.toIntOrNull()
 
-        // Plot / Description (includes hidden .ep-desc-more span, strips Read more button)
         val descClone = doc.selectFirst(".episode-desc")?.clone()
         descClone?.select(".ep-desc-toggle")?.remove()
         val plot = descClone?.text()?.trim()?.ifBlank { null }
             ?: doc.select(".wp-content p").joinToString("\n\n") { it.text().trim() }.trim().ifBlank { null }
             ?: doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
 
-        // Episodes extraction
         val episodes = extractEpisodesFromDoc(doc).toMutableList()
 
-        // If on an /episodes/ page without the episode list widget, check parent /tvshows/ URL
         if (episodes.isEmpty() && isEpisodePage) {
             val parentSeriesUrl = doc.selectFirst("#pag_episodes a[aria-label='Episodes list']")?.attr("href")
                 ?.let { fixUrlNull(it) }
@@ -345,7 +364,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // Final fallback if no episode list was found
         if (episodes.isEmpty()) {
             val fallbackEpNum = TITLE_EP_REGEX.find(rawTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 1
             episodes.add(
@@ -359,7 +377,6 @@ class HentaimamaProvider : MainAPI() {
             episodes.sortWith(compareBy({ it.season ?: 1 }, { it.episode ?: Int.MAX_VALUE }))
         }
 
-        // Recommendations / Similar titles
         val recommendations = mutableListOf<SearchResponse>()
         val seenRecs = HashSet<String>()
         for (el in doc.select(".ep-similar .ep-sim-list a.ep-sim-card")) {
@@ -378,7 +395,6 @@ class HentaimamaProvider : MainAPI() {
             )
         }
 
-        // Standard DooPlay related titles fallback (for /tvshows/ pages)
         if (recommendations.isEmpty()) {
             for (el in doc.select("#single_relacionados article")) {
                 val a = el.selectFirst("a[href]") ?: continue
@@ -418,7 +434,6 @@ class HentaimamaProvider : MainAPI() {
         var doc = res.document
         var htmlText = res.text
 
-        // If a /tvshows/ URL was somehow sent directly, jump to its first episode
         if (!pageUrl.contains("/episodes/") && doc.select(".playex").isEmpty()) {
             val firstEpUrl = doc.selectFirst(".dt-se-list a.dt-se-item[href], #seasons ul.episodios li a[href*='/episodes/']")
                 ?.attr("href")?.let { fixUrlNull(it) }
@@ -434,7 +449,6 @@ class HentaimamaProvider : MainAPI() {
         val seenSubs = Collections.synchronizedSet(mutableSetOf<String>())
         val foundAny = AtomicBoolean(false)
 
-        // Map option number -> display label (e.g., 5 -> "mi-1", 3 -> "mi-2", 1 -> "mi-3")
         val mirrorLabels = LinkedHashMap<Int, String>()
         for (a in doc.select(".dt-mi-tabs a[href*='option-']")) {
             val idx = OPTION_ID_REGEX.find(a.attr("href"))?.groupValues?.get(1)?.toIntOrNull() ?: continue
@@ -454,10 +468,8 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // Collect all embed tasks: Pair(url, label)
         val embedQueue = mutableListOf<Pair<String, String>>()
 
-        // 1. Pre-rendered iframes/videos already inside .playex
         for (box in doc.select(".playex [id^='option-']")) {
             val idx = OPTION_ID_REGEX.find(box.id())?.groupValues?.get(1)?.toIntOrNull()
             val label = if (idx != null) mirrorLabels[idx] ?: "Mirror $idx" else "Mirror"
@@ -476,7 +488,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // Fallback if .playex had an iframe outside #option-*
         for (iframe in doc.select(".playex iframe")) {
             val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }
             val clean = cleanUrl(src)
@@ -485,7 +496,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // 2. Lazy-loaded mirrors via WordPress admin-ajax.php (action=get_player_contents)
         val postId = extractPostId(doc, htmlText)
         val ajaxEndpoint = AJAX_URL_REGEX.find(htmlText)?.groupValues?.get(1)
             ?: "$mainUrl/wp-admin/admin-ajax.php"
@@ -501,11 +511,9 @@ class HentaimamaProvider : MainAPI() {
             val resolvedFragments = LinkedHashMap<Int, String>()
             val firstIdx = mirrorLabels.keys.first()
 
-            // First AJAX call — often returns the full array of mirrors at once
             val firstMap = fetchPlayerContents(ajaxEndpoint, postId, firstIdx, ajaxHeaders)
             resolvedFragments.putAll(firstMap)
 
-            // Fetch any remaining mirror slots not returned by the first request
             val missing = mirrorLabels.keys.filter { !resolvedFragments.containsKey(it) }
             if (missing.isNotEmpty()) {
                 val extraResults = missing.amap { optIdx ->
@@ -521,7 +529,6 @@ class HentaimamaProvider : MainAPI() {
                 }
             }
 
-            // Parse HTML fragments from AJAX responses
             for ((optIdx, fragment) in resolvedFragments) {
                 val label = mirrorLabels[optIdx] ?: "Mirror $optIdx"
                 val fragDoc = Jsoup.parseBodyFragment(fragment, mainUrl)
@@ -551,7 +558,6 @@ class HentaimamaProvider : MainAPI() {
                     }
                 }
 
-                // Direct media URL regex fallback inside AJAX HTML snippet
                 extractInlineMediaFromText(
                     text = unescapedFrag,
                     label = label,
@@ -565,7 +571,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // 3. Resolve all discovered embeds in parallel
         embedQueue.amap { (embedUrl, label) ->
             resolveEmbed(
                 embedUrl = embedUrl,
@@ -598,7 +603,6 @@ class HentaimamaProvider : MainAPI() {
     ) {
         if (depth > 2 || isAdUrl(embedUrl)) return
 
-        // Direct .mp4 / .m3u8 URL
         val lower = embedUrl.lowercase(Locale.US)
         if (lower.contains(".mp4") || lower.contains(".m3u8")) {
             if (!lower.contains("dt_embed=") && !lower.contains("player.php")) {
@@ -630,7 +634,6 @@ class HentaimamaProvider : MainAPI() {
             return
         }
 
-        // External host -> try CloudStream built-in extractors first
         val extracted = try {
             loadExtractor(embedUrl, referer, subtitleCallback, callback)
         } catch (_: Exception) {
@@ -640,7 +643,6 @@ class HentaimamaProvider : MainAPI() {
         if (extracted) {
             foundAny.set(true)
         } else {
-            // Fallback HTML/JS scrape if extractor doesn't recognize the host
             extractInternalEmbed(
                 embedUrl = embedUrl,
                 referer = referer,
@@ -690,7 +692,6 @@ class HentaimamaProvider : MainAPI() {
         val unescapedBody = unescapeJsText(bodyText)
         val embedDoc = response.document
 
-        // 1. HTML5 <video> / <source> elements (handles dt_embed=r2-mp4 multi-quality tags)
         for (source in embedDoc.select("video source[src], video[src]")) {
             val src = cleanUrl(source.attr("src").ifBlank { source.attr("data-src") }) ?: continue
             val qLabel = source.attr("label")
@@ -702,7 +703,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // 2. HTML5 <track> subtitles
         for (track in embedDoc.select("track[src]")) {
             val subUrl = cleanUrl(track.attr("src")) ?: continue
             val subLang = track.attr("label")
@@ -713,7 +713,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // 3. JS player configs (JWPlayer / Plyr / Video.js) + direct MP4/M3U8 & VTT/SRT regex
         extractInlineMediaFromText(
             text = unescapedBody,
             label = label,
@@ -725,7 +724,6 @@ class HentaimamaProvider : MainAPI() {
             foundAny = foundAny
         )
 
-        // 4. Nested iframe fallback
         for (iframe in embedDoc.select("iframe")) {
             val nested = cleanUrl(iframe.attr("src").ifBlank { iframe.attr("data-src") }) ?: continue
             if (!isAdUrl(nested) && seenEmbeds.add(nested)) {
@@ -755,7 +753,6 @@ class HentaimamaProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
         foundAny: AtomicBoolean
     ) {
-        // Structured source objects with optional quality label
         for (match in SOURCE_OBJ_REGEX.findAll(text)) {
             val block = match.value
             val mediaUrl = cleanUrl(match.groupValues[1]) ?: continue
@@ -765,7 +762,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // Key-value media URLs
         for (match in MEDIA_KV_REGEX.findAll(text)) {
             val mediaUrl = cleanUrl(match.groupValues[1]) ?: continue
             if (emitStream(mediaUrl, label, referer, null, seenStreams, callback)) {
@@ -773,7 +769,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // Raw .mp4 / .m3u8 URLs
         for (match in RAW_MEDIA_REGEX.findAll(text)) {
             val mediaUrl = cleanUrl(match.value) ?: continue
             if (emitStream(mediaUrl, label, referer, null, seenStreams, callback)) {
@@ -781,7 +776,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // JS subtitle objects
         for (match in SUB_OBJ_REGEX.findAll(text)) {
             val block = match.value
             val subUrl = cleanUrl(match.groupValues[1]) ?: continue
@@ -791,7 +785,6 @@ class HentaimamaProvider : MainAPI() {
             }
         }
 
-        // Raw .vtt / .srt URLs
         for (match in SUB_RAW_REGEX.findAll(text)) {
             val subUrl = cleanUrl(match.value) ?: continue
             if (seenSubs.add(subUrl)) {
@@ -932,7 +925,6 @@ class HentaimamaProvider : MainAPI() {
             val results = LinkedHashMap<String, SearchResponse>()
             if (raw.startsWith("{")) {
                 val obj = JSONObject(raw)
-                // WordPress REST error response (e.g., expired nonce)
                 if (obj.has("code") && obj.has("message") && !obj.has("url")) {
                     return null
                 }
@@ -991,6 +983,7 @@ class HentaimamaProvider : MainAPI() {
             val linkEl = el.selectFirst("div.data h3 a[href]")
                 ?: el.selectFirst("div.poster a[href]")
                 ?: el.selectFirst("div.image a[href]")
+                ?: el.selectFirst("a[href*='/tvshows/'], a[href*='/episodes/']")
                 ?: continue
 
             val href = fixUrlNull(linkEl.attr("href")) ?: continue
@@ -1076,7 +1069,6 @@ class HentaimamaProvider : MainAPI() {
         val episodes = mutableListOf<Episode>()
         val seenUrls = HashSet<String>()
 
-        // 1. Custom Hentaimama series episodes widget (.dt-se-list a.dt-se-item)
         for (el in doc.select(".dt-se-list a.dt-se-item")) {
             val epUrl = fixUrlNull(el.attr("href")) ?: continue
             if (!seenUrls.add(epUrl)) continue
@@ -1103,7 +1095,6 @@ class HentaimamaProvider : MainAPI() {
 
         if (episodes.isNotEmpty()) return episodes
 
-        // 2. Standard DooPlay #seasons layout fallback (for /tvshows/ pages)
         for (seasonBlock in doc.select("#seasons .se-c")) {
             val seasonNum = NUMBER_REGEX.find(seasonBlock.selectFirst(".se-q .se-t")?.text().orEmpty())
                 ?.groupValues?.get(1)?.toIntOrNull() ?: 1
@@ -1271,3 +1262,4 @@ class HentaimamaProvider : MainAPI() {
         return null
     }
 }
+
