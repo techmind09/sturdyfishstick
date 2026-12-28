@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.plugins.BasePlugin
 class Plugin: BasePlugin() {
     override fun load() {
     registerMainAPI(JavSubbedProvider())
+    registerMainAPI(JavtifulProvider())
     registerExtractorAPI(StreamVOE())
     registerExtractorAPI(StreamST())
     registerExtractorAPI(StreamDood())
