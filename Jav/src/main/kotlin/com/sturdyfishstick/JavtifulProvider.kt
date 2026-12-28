@@ -2,7 +2,9 @@ package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
+import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -21,6 +23,23 @@ class JavtifulProvider : MainAPI() {
         private const val SUBTITLECAT_URL = "https://www.subtitlecat.com"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+        private val PLAYBACK_TOKEN_REGEX =
+            Regex("""(?i)(?:https?://[^"'\s<>\\]*)?/playback/token=[A-Za-z0-9_=%&.\-]+""")
+        private val MEDIA_URL_REGEX =
+            Regex("""https?://[^"'\s<>\\]+\.(?:m3u8|mp4)(?:\?[^"'\s<>\\]*)?""", RegexOption.IGNORE_CASE)
+        private val WEBVIEW_STREAM_REGEX = Regex(
+            """(?i)^https?://(?:[^/]+\.)?javtiful\.com/playback/token=|^https?://(?![^?#]*(?:_preview|/videos/previews/|/previews/|shorts\.avtik\.com|fozekikikiminu|doppiocdn|ohmycams|strpst|preroll))[^?#]+\.(?:m3u8|mp4)(?:[?#]|$)"""
+        )
+
+        private val WATCH_VIDEO_ID_REGEX = Regex(""""videoId"\s*:\s*(\d+)""")
+        private val WATCH_TICKET_REGEX = Regex(""""ticket"\s*:\s*"([^"]+)"""")
+        private val WATCH_POSTER_REGEX = Regex(""""videoPoster"\s*:\s*"([^"]+)"""")
+        private val URL_VIDEO_ID_REGEX = Regex("""^https?://[^/]+/(?:[a-z]{2}/)?(?:video/)?(\d+)(?:/|-|$)""")
+        private val LD_EMBED_URL_REGEX = Regex(""""embedUrl"\s*:\s*"([^"]+)"""")
+        private val LD_DURATION_REGEX = Regex(""""duration"\s*:\s*"([^"]+)"""")
+        private val META_RUNTIME_REGEX = Regex("""(?i)Runtime:\s*(\d{1,2}:\d{2}(?::\d{2})?)""")
+        private val ISO_DURATION_REGEX = Regex("""(?i)PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?""")
 
         private val FC2_REGEX =
             Regex("""(?i)(?<![a-z0-9])fc2[-_\s.]*(?:ppv[-_\s.]*)?(\d{5,9})(?!\d)""")
@@ -80,7 +99,50 @@ class JavtifulProvider : MainAPI() {
         private val NON_HINDI_URL_REGEX = Regex(
             """(?i)[-_./](?:en|eng|english|ja|jp|jpn|zh|zh-cn|zh-tw|chi|ko|kor|id|ind|vi|vie|th|tha|ms|tl|es|spa|fr|fra|de|deu|ger|pt|pt-br|ru|rus|ar|ara|it|tr|ur|bn|ta|te|ml|kn|mr|gu|pa|pl|uk|cs|sv|no|da|fi|el|he|iw|ro|hu)\.(?:srt|vtt|ass|ssa)(?:$|\?)"""
         )
+
+        private val TRIGGER_PLAYER_JS = """
+            (function() {
+                var tries = 0;
+                var pinged = false;
+                function trigger() {
+                    tries++;
+                    var startBtn = document.querySelector('[data-playback-start]');
+                    if (startBtn) { try { startBtn.click(); } catch (e) {} }
+                    var playBtn = document.querySelector('.plyr__control--overlaid[data-plyr="play"], button[data-plyr="play"]');
+                    if (playBtn) { try { playBtn.click(); } catch (e) {} }
+                    var v = document.querySelector('video#front-player, .front-player-shell video, video');
+                    if (v) {
+                        var srcEl = v.querySelector('source');
+                        var src = v.currentSrc || v.src || (srcEl ? srcEl.src : '');
+                        if (src && (src.indexOf('/playback/token=') !== -1 || src.indexOf('.m3u8') !== -1 || (src.indexOf('.mp4') !== -1 && src.indexOf('_preview') === -1))) {
+                            if (!pinged) {
+                                pinged = true;
+                                try {
+                                    fetch(src, { method: 'GET', headers: { 'Range': 'bytes=0-1' }, credentials: 'include' }).catch(function(){});
+                                } catch (e) {}
+                                try {
+                                    v.muted = true;
+                                    v.preload = 'auto';
+                                    var p = v.play();
+                                    if (p && p.catch) p.catch(function(){});
+                                } catch (e) {}
+                            }
+                            return;
+                        }
+                    }
+                    if (tries < 25) {
+                        setTimeout(trigger, 400);
+                    }
+                }
+                trigger();
+            })();
+        """.trimIndent()
     }
+
+    private data class PlaybackConfig(
+        val videoId: String,
+        val ticket: String
+    )
 
     private data class TitleMatchSpec(
         val queryCandidates: List<String>,
@@ -129,7 +191,7 @@ class JavtifulProvider : MainAPI() {
         "$mainUrl/videos?sort=most_liked" to "Most Liked",
         "$mainUrl/shorts" to "Shorts",
 
-        // Explore Categories (from HTML)
+        // Explore Categories
         "$mainUrl/category/big-tits" to "Category: Big Tits",
         "$mainUrl/category/beautiful-girl" to "Category: Beautiful Girl",
         "$mainUrl/category/married-woman" to "Category: Married Woman",
@@ -139,7 +201,7 @@ class JavtifulProvider : MainAPI() {
         "$mainUrl/category/affair" to "Category: Affair",
         "$mainUrl/category/office-lady" to "Category: Office Lady",
 
-        // Top Studios / Channels (from HTML)
+        // Top Studios / Channels
         "$mainUrl/channel/fc2ppv" to "Studio: FC2PPV",
         "$mainUrl/channel/s1-no1-style" to "Studio: S1 NO.1 STYLE",
         "$mainUrl/channel/madonna" to "Studio: Madonna",
@@ -153,7 +215,7 @@ class JavtifulProvider : MainAPI() {
         "$mainUrl/channel/planet-plus" to "Studio: Planet Plus",
         "$mainUrl/channel/caribbean" to "Studio: Caribbean",
 
-        // Top Actresses (from HTML)
+        // Top Actresses
         "$mainUrl/actress/hatano-yui" to "Actress: Hatano Yui",
         "$mainUrl/actress/iioka-kanako" to "Actress: Iioka Kanako",
         "$mainUrl/actress/misono-waka" to "Actress: Misono Waka",
@@ -219,33 +281,47 @@ class JavtifulProvider : MainAPI() {
         val doc = app.get(fullUrl, headers = requestHeaders).document
 
         val title = extractPageTitle(doc)
+        val watchConfigData = doc.selectFirst("script#watch-config")?.data().orEmpty()
 
         val poster = doc.selectFirst("meta[property=\"og:image\"]")?.attr("content")
             ?.takeIf { it.isNotBlank() }
-            ?: doc.selectFirst("video")?.attr("poster")?.takeIf { it.isNotBlank() }
-            ?: doc.selectFirst("img[data-front-lazy-src]")?.attr("data-front-lazy-src")
-                ?.takeIf { it.isNotBlank() && !it.contains("placeholder") }
+            ?: doc.selectFirst("video#front-player")?.attr("poster")
+                ?.takeIf { it.isNotBlank() }
+            ?: WATCH_POSTER_REGEX.find(watchConfigData)?.groupValues?.getOrNull(1)
+                ?.replace("\\/", "/")
+                ?.takeIf { it.isNotBlank() }
 
         val plot = doc.selectFirst("meta[property=\"og:description\"]")?.attr("content")
             ?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("meta[name=\"description\"]")?.attr("content")
                 ?.takeIf { it.isNotBlank() }
 
-        val tags = doc.select("a[href^=\"/category/\"], a[href^=\"/channel/\"]")
-            .map { it.text().trim() }
+        val tags = buildList {
+            doc.select("div.watch-meta a[href^=\"/category/\"], div.watch-meta a[href^=\"/channel/\"]")
+                .forEach { add(it.text().trim()) }
+            doc.select(
+                "div.watch-detail-footer a[href=\"/censored\"], div.watch-detail-footer a[href=\"/uncensored\"], div.watch-detail-footer a[href=\"/reducing-mosaic\"], div.watch-detail-footer a[href=\"/ai-uncensored\"]"
+            ).forEach { add(it.text().trim()) }
+            doc.select("div.watch-meta button.watch-link-chip")
+                .forEach { add(it.text().trim()) }
+        }.filter { it.isNotBlank() }.distinct()
+
+        val actors = doc.select("div.watch-meta .watch-actor-list a[href^=\"/actress/\"]")
+            .map { el ->
+                el.selectFirst("span")?.text()?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: el.selectFirst("img")?.attr("alt")?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                    ?: el.text().trim()
+            }
             .filter { it.isNotBlank() }
             .distinct()
 
-        val actors = doc.select("a[href^=\"/actress/\"]")
-            .map { it.text().trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
+        val rawDuration = extractVideoDuration(doc)
+        val durationMinutes = parseDurationMinutes(rawDuration)
 
-        val durationText = doc.selectFirst("span.video-card__details")?.text()
-            ?: doc.selectFirst("meta[property=\"video:duration\"]")?.attr("content")
-        val durationMinutes = parseDurationMinutes(durationText)
-
-        val recommendations = doc.select("article.video-card:not(.video-card--partner)")
+        val recommendations = doc.select("aside.watch-related article.video-card:not(.video-card--partner)")
+            .ifEmpty { doc.select("article.video-card:not(.video-card--partner)") }
             .mapNotNull { it.toVideoResult() }
             .filter { it.url != fullUrl }
             .distinctBy { it.url }
@@ -276,8 +352,9 @@ class JavtifulProvider : MainAPI() {
     ): Boolean {
         val fullUrl = fixUrl(data)
         val response = app.get(fullUrl, headers = requestHeaders)
-        val html = response.text.replace("\\/", "/").replace("\\u0026", "&")
         val doc = response.document
+        val pageCookies = response.cookies
+        val cookieHeader = pageCookies.toCookieHeader()
 
         val pageTitle = extractPageTitle(doc)
         val seenUrls = mutableSetOf<String>()
@@ -297,49 +374,408 @@ class JavtifulProvider : MainAPI() {
         // 1. Fetch matching Hindi-only subtitles from SubtitleCat
         fetchSubtitleCatHindiSubs(pageTitle, fullUrl, seenSubs, subtitleCallback)
 
-        // 2. Direct <video> / <source> tags
-        doc.select("video source[src], video[src]").forEach { el ->
-            val src = fixUrlNull(el.attr("src")) ?: return@forEach
-            val label = el.attr("label").ifBlank { el.attr("data-quality") }.ifBlank { "HD" }
-            if (emitDirectLink(src, label, fullUrl, seenUrls, callback)) {
+        // 2. Direct POST /video/{videoId}/playback API using watch-config ticket (fast path)
+        val playbackConfig = extractPlaybackConfig(doc, fullUrl)
+        if (playbackConfig != null) {
+            if (fetchPlaybackApiSources(playbackConfig, fullUrl, pageCookies, seenUrls, callback)) {
                 found = true
             }
         }
 
-        // 3. Inline .m3u8 / .mp4 URLs (skip short hover previews when full stream exists)
-        val mediaRegex =
-            Regex("""https?://[^"'\s<>]+\.(?:m3u8|mp4)(?:\?[^"'\s<>]*)?""", RegexOption.IGNORE_CASE)
-        val scriptMatches = mediaRegex.findAll(html).map { it.value }.distinct().toList()
-        val fullStreams = scriptMatches.filterNot { it.contains("_preview.mp4", ignoreCase = true) }
-        val targets = if (fullStreams.isNotEmpty()) fullStreams else scriptMatches
+        // 3. Direct main-player HTML fallback (if tokenized URL is already embedded in DOM)
+        if (!found && extractFullLinksFromDoc(doc, fullUrl, cookieHeader, seenUrls, callback, isEmbedPage = false)) {
+            found = true
+        }
 
-        for (streamUrl in targets) {
-            val label = when {
-                streamUrl.contains("1080") -> "1080p"
-                streamUrl.contains("720") -> "720p"
-                streamUrl.contains("480") -> "480p"
-                streamUrl.contains(".m3u8", ignoreCase = true) -> "HLS"
-                else -> "MP4"
+        // 4. Embed page check (/embed/{videoId}) with ticket API + DOM fallback
+        val embedUrl = extractEmbedUrl(doc)
+        if (!found && embedUrl != null) {
+            try {
+                val embedRes = app.get(
+                    embedUrl,
+                    headers = requestHeaders + mapOf("Referer" to fullUrl),
+                    cookies = pageCookies
+                )
+                val mergedCookies = pageCookies + embedRes.cookies
+                val mergedCookieHeader = mergedCookies.toCookieHeader()
+
+                val embedConfig = extractPlaybackConfig(embedRes.document, embedUrl)
+                if (embedConfig != null &&
+                    fetchPlaybackApiSources(embedConfig, embedUrl, mergedCookies, seenUrls, callback)
+                ) {
+                    found = true
+                } else if (extractFullLinksFromDoc(
+                        embedRes.document,
+                        embedUrl,
+                        mergedCookieHeader,
+                        seenUrls,
+                        callback,
+                        isEmbedPage = true
+                    )
+                ) {
+                    found = true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Fall through to WebView fallback below
             }
-            if (emitDirectLink(streamUrl, label, fullUrl, seenUrls, callback)) {
+        }
+
+        // 5. WebView fallback (only if Cloudflare/JS blocks the direct POST API)
+        if (!found) {
+            if (resolveFullStreamViaWebView(fullUrl, fullUrl, pageCookies, seenUrls, callback)) {
+                found = true
+            } else if (embedUrl != null && resolveFullStreamViaWebView(embedUrl, fullUrl, pageCookies, seenUrls, callback)) {
                 found = true
             }
         }
 
-        // 4. Embedded iframes fallback (Hindi-only subtitle wrapper passed)
-        doc.select("iframe[src]").forEach { iframe ->
-            val iframeUrl = fixUrlNull(iframe.attr("src")) ?: return@forEach
-            if (iframeUrl.contains("ads", ignoreCase = true) ||
-                iframeUrl.contains("fozekikikiminu", ignoreCase = true)
-            ) {
-                return@forEach
-            }
-            if (loadExtractor(iframeUrl, fullUrl, hindiOnlySubtitleCallback, callback)) {
-                found = true
+        // 6. External iframe fallback (skip own /embed/ and ad domains)
+        if (!found) {
+            doc.select("iframe[src]").forEach { iframe ->
+                val iframeUrl = fixUrlNull(iframe.attr("src")) ?: return@forEach
+                if (iframeUrl.contains("javtiful.com/embed/", ignoreCase = true) ||
+                    iframeUrl.contains("ads", ignoreCase = true) ||
+                    iframeUrl.contains("fozekikikiminu", ignoreCase = true)
+                ) {
+                    return@forEach
+                }
+                if (loadExtractor(iframeUrl, fullUrl, hindiOnlySubtitleCallback, callback)) {
+                    found = true
+                }
             }
         }
 
         return found
+    }
+
+    private suspend fun fetchPlaybackApiSources(
+        config: PlaybackConfig,
+        referer: String,
+        baseCookies: Map<String, String>,
+        seenUrls: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val playbackApiUrl = "$mainUrl/video/${config.videoId}/playback"
+        val playbackHeaders = requestHeaders + mapOf(
+            "Referer" to referer,
+            "Origin" to mainUrl,
+            "Accept" to "application/json, text/plain, */*",
+            "X-Requested-With" to "XMLHttpRequest"
+        )
+
+        return try {
+            val res = app.post(
+                url = playbackApiUrl,
+                headers = playbackHeaders,
+                cookies = baseCookies,
+                data = mapOf("ticket" to config.ticket)
+            )
+            val bodyText = res.text.trim()
+            if (res.code != 200 || !bodyText.startsWith("{")) return false
+
+            val json = JSONObject(bodyText)
+            if (!json.optBoolean("success", false)) return false
+
+            val sources = json.optJSONArray("sources") ?: return false
+            if (sources.length() == 0) return false
+
+            val defaultQuality = json.optInt("defaultQuality", 0)
+            val mergedCookieHeader = (baseCookies + res.cookies).toCookieHeader()
+            var found = false
+
+            for (i in 0 until sources.length()) {
+                val item = sources.optJSONObject(i) ?: continue
+                val rawSrc = item.optString("src").trim()
+                val streamUrl = fixUrlNull(rawSrc) ?: continue
+                if (!isPlaybackStreamUrl(streamUrl)) continue
+
+                val mimeType = item.optString("type").trim()
+                val size = item.optInt("size", 0)
+                val rawLabel = item.optString("label").trim()
+                val isHls = streamUrl.contains(".m3u8", ignoreCase = true) ||
+                    mimeType.contains("mpegurl", ignoreCase = true) ||
+                    mimeType.contains("hls", ignoreCase = true)
+
+                val label = when {
+                    rawLabel.isNotBlank() -> rawLabel
+                    size > 0 -> "${size}p"
+                    isHls -> "HLS"
+                    sources.length() == 1 && defaultQuality > 0 -> "${defaultQuality}p"
+                    else -> "Full"
+                }
+
+                val qualityValue = parseQuality(rawLabel.ifBlank { if (size > 0) size.toString() else "" })
+                    .let { q ->
+                        if (q == Qualities.Unknown.value && sources.length() == 1 && defaultQuality > 0) {
+                            parseQuality(defaultQuality.toString())
+                        } else {
+                            q
+                        }
+                    }
+
+                if (emitDirectLink(
+                        url = streamUrl,
+                        label = label,
+                        referer = referer,
+                        cookieHeader = mergedCookieHeader,
+                        seen = seenUrls,
+                        callback = callback,
+                        isHlsOverride = isHls,
+                        qualityOverride = qualityValue
+                    )
+                ) {
+                    found = true
+                }
+            }
+
+            found
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun extractPlaybackConfig(doc: Document, pageUrl: String): PlaybackConfig? {
+        val raw = doc.selectFirst("script#watch-config")?.data()?.trim().orEmpty()
+        var videoId: String? = null
+        var ticket: String? = null
+
+        if (raw.isNotEmpty()) {
+            try {
+                val obj = JSONObject(raw)
+                val idVal = obj.optString("videoId").trim()
+                if (idVal.isNotEmpty() && idVal != "0" && idVal != "null") {
+                    videoId = idVal
+                }
+                val playbackObj = obj.optJSONObject("playback")
+                val ticketVal = playbackObj?.optString("ticket")?.trim().orEmpty()
+                if (ticketVal.isNotEmpty()) {
+                    ticket = ticketVal
+                }
+            } catch (_: Exception) {
+                // Fall back to regex extraction below
+            }
+
+            if (videoId.isNullOrBlank()) {
+                videoId = WATCH_VIDEO_ID_REGEX.find(raw)?.groupValues?.getOrNull(1)
+            }
+            if (ticket.isNullOrBlank()) {
+                ticket = WATCH_TICKET_REGEX.find(raw)?.groupValues?.getOrNull(1)
+            }
+        }
+
+        if (videoId.isNullOrBlank()) {
+            videoId = URL_VIDEO_ID_REGEX.find(pageUrl)?.groupValues?.getOrNull(1)
+        }
+
+        return if (!videoId.isNullOrBlank() && !ticket.isNullOrBlank()) {
+            PlaybackConfig(videoId = videoId, ticket = ticket)
+        } else {
+            null
+        }
+    }
+
+    private suspend fun extractFullLinksFromDoc(
+        doc: Document,
+        referer: String,
+        cookieHeader: String?,
+        seenUrls: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit,
+        isEmbedPage: Boolean
+    ): Boolean {
+        var found = false
+
+        val videoSelector = if (isEmbedPage) {
+            "video source[src], video[src]"
+        } else {
+            ".front-player-shell video source[src], .front-player-shell video[src], video#front-player source[src], video#front-player[src]"
+        }
+
+        doc.select(videoSelector).forEach { el ->
+            val src = fixUrlNull(el.attr("src")) ?: return@forEach
+            if (!isPlaybackStreamUrl(src)) return@forEach
+            val rawQuality = el.attr("size")
+                .ifBlank { el.attr("label") }
+                .ifBlank { el.attr("data-quality") }
+            val label = when {
+                rawQuality.isNotBlank() && rawQuality.all { it.isDigit() } -> "${rawQuality}p"
+                rawQuality.isNotBlank() -> rawQuality
+                src.contains(".m3u8", ignoreCase = true) -> "HLS"
+                else -> "Full"
+            }
+            if (emitDirectLink(src, label, referer, cookieHeader, seenUrls, callback)) {
+                found = true
+            }
+        }
+
+        val cleanDoc = doc.clone()
+        cleanDoc.select("aside.watch-related, .watch-video-group, article.video-card").remove()
+        cleanDoc.select("[data-front-video-preview-src]").removeAttr("data-front-video-preview-src")
+        val cleanHtml = cleanDoc.html().replace("\\/", "/").replace("\\u0026", "&")
+
+        PLAYBACK_TOKEN_REGEX.findAll(cleanHtml).forEach { match ->
+            val streamUrl = fixUrlNull(match.value) ?: return@forEach
+            if (isPlaybackStreamUrl(streamUrl)) {
+                if (emitDirectLink(streamUrl, "Full", referer, cookieHeader, seenUrls, callback)) {
+                    found = true
+                }
+            }
+        }
+
+        if (!found) {
+            MEDIA_URL_REGEX.findAll(cleanHtml).map { it.value }.distinct().forEach { streamUrl ->
+                if (!isPlaybackStreamUrl(streamUrl)) return@forEach
+                val label = when {
+                    streamUrl.contains("2160") || streamUrl.contains("4k", ignoreCase = true) -> "4K"
+                    streamUrl.contains("1080") -> "1080p"
+                    streamUrl.contains("720") -> "720p"
+                    streamUrl.contains("480") -> "480p"
+                    streamUrl.contains(".m3u8", ignoreCase = true) -> "HLS"
+                    else -> "Full"
+                }
+                if (emitDirectLink(streamUrl, label, referer, cookieHeader, seenUrls, callback)) {
+                    found = true
+                }
+            }
+        }
+
+        return found
+    }
+
+    private suspend fun resolveFullStreamViaWebView(
+        targetUrl: String,
+        referer: String,
+        pageCookies: Map<String, String>,
+        seenUrls: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            val resolver = WebViewResolver(
+                interceptUrl = WEBVIEW_STREAM_REGEX,
+                useOkhttp = false,
+                script = TRIGGER_PLAYER_JS,
+                timeout = 30_000L
+            )
+
+            val res = app.get(
+                targetUrl,
+                headers = requestHeaders + mapOf("Referer" to referer),
+                cookies = pageCookies,
+                timeout = 35L,
+                interceptor = resolver
+            )
+
+            val finalUrl: String
+            val contentType: String
+            val webViewCookie: String?
+            val webViewReferer: String
+            try {
+                finalUrl = res.url
+                contentType = res.headers["Content-Type"].orEmpty().lowercase()
+                webViewCookie = res.okhttpResponse.request.header("Cookie")
+                webViewReferer = res.okhttpResponse.request.header("Referer").orEmpty().ifBlank { targetUrl }
+            } finally {
+                try {
+                    res.okhttpResponse.close()
+                } catch (_: Exception) {
+                }
+            }
+
+            val isValidStream = !isPreviewUrl(finalUrl) &&
+                !contentType.contains("text/html") && (
+                isPlaybackStreamUrl(finalUrl) ||
+                    contentType.contains("video/") ||
+                    contentType.contains("mpegurl")
+                )
+
+            if (!isValidStream) return false
+
+            val mergedCookie = mergeCookieHeaders(pageCookies.toCookieHeader(), webViewCookie)
+            val isHls = finalUrl.contains(".m3u8", ignoreCase = true) || contentType.contains("mpegurl")
+            val label = if (isHls) "HLS" else "Full"
+            emitDirectLink(
+                url = finalUrl,
+                label = label,
+                referer = webViewReferer,
+                cookieHeader = mergedCookie,
+                seen = seenUrls,
+                callback = callback,
+                isHlsOverride = isHls
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun extractEmbedUrl(doc: Document): String? {
+        doc.select("script[type=\"application/ld+json\"]").forEach { script ->
+            LD_EMBED_URL_REGEX.find(script.data())?.groupValues?.getOrNull(1)
+                ?.replace("\\/", "/")
+                ?.takeIf { it.isNotBlank() }
+                ?.let { return fixUrl(it) }
+        }
+        val watchConfigData = doc.selectFirst("script#watch-config")?.data().orEmpty()
+        val videoId = WATCH_VIDEO_ID_REGEX.find(watchConfigData)?.groupValues?.getOrNull(1)
+        return videoId?.let { "$mainUrl/embed/$it" }
+    }
+
+    private fun extractVideoDuration(doc: Document): String? {
+        doc.select("script[type=\"application/ld+json\"]").forEach { script ->
+            LD_DURATION_REGEX.find(script.data())?.groupValues?.getOrNull(1)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { return it }
+        }
+        val metaDesc = doc.selectFirst("meta[name=\"description\"]")?.attr("content").orEmpty()
+        META_RUNTIME_REGEX.find(metaDesc)?.groupValues?.getOrNull(1)?.let { return it }
+        return doc.selectFirst("meta[property=\"video:duration\"]")?.attr("content")
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun isPlaybackStreamUrl(url: String): Boolean {
+        if (!url.startsWith("http") || isPreviewUrl(url)) return false
+        val pathOnly = url.substringBefore("?").substringBefore("#")
+        return url.contains("/playback/token=", ignoreCase = true) ||
+            pathOnly.endsWith(".m3u8", ignoreCase = true) ||
+            pathOnly.endsWith(".mp4", ignoreCase = true)
+    }
+
+    private fun isPreviewUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("_preview") ||
+            lower.contains("preview.mp4") ||
+            lower.contains("/videos/previews/") ||
+            lower.contains("/previews/") ||
+            lower.contains("shorts.avtik.com") ||
+            lower.contains("fozekikikiminu") ||
+            lower.contains("doppiocdn") ||
+            lower.contains("ohmycams") ||
+            lower.contains("strpst") ||
+            lower.contains("preroll")
+    }
+
+    private fun Map<String, String>.toCookieHeader(): String? {
+        if (isEmpty()) return null
+        return entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    private fun mergeCookieHeaders(vararg sources: String?): String? {
+        val merged = LinkedHashMap<String, String>()
+        sources.forEach { raw ->
+            raw?.split(";")?.forEach { pair ->
+                val trimmed = pair.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) {
+                    merged[trimmed.substring(0, eq).trim()] = trimmed.substring(eq + 1).trim()
+                }
+            }
+        }
+        if (merged.isEmpty()) return null
+        return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
     private suspend fun fetchSubtitleCatHindiSubs(
@@ -421,7 +857,7 @@ class JavtifulProvider : MainAPI() {
                     }
                     subtitleCallback(newSubtitleFile(lang = label, url = srtUrl))
                     emittedCount++
-                    break // one Hindi track per matching release entry
+                    break
                 }
             }
         }
@@ -436,7 +872,6 @@ class JavtifulProvider : MainAPI() {
                 val doc = res.document
                 val rawHtml = res.text.replace("\\/", "/")
 
-                // 1. Direct anchors whose href ends in -hi.srt / _hi.srt / .hi.srt / hindi.srt
                 doc.select("a[href]").forEach { anchor ->
                     val href = anchor.attr("href").trim()
                     if (href.isBlank()) return@forEach
@@ -464,7 +899,6 @@ class JavtifulProvider : MainAPI() {
                     }
                 }
 
-                // 2. Fallback regex scan in raw HTML/scripts for Hindi .srt/.vtt paths
                 RAW_HINDI_SRT_REGEX.findAll(rawHtml).forEach { match ->
                     val resolved = resolveSubtitleCatUrl(match.value, detailUrl) ?: return@forEach
                     if (!NON_HINDI_URL_REGEX.containsMatchIn(resolved)) {
@@ -475,10 +909,8 @@ class JavtifulProvider : MainAPI() {
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // Continue to standard -hi.srt suffix probe below
         }
 
-        // 3. Standard SubtitleCat Hindi suffix fallback (e.g., .../ROE-607.html -> .../ROE-607-hi.srt)
         if (detailUrl.endsWith(".html", ignoreCase = true)) {
             found.add(detailUrl.dropLast(5) + "-hi.srt")
         }
@@ -498,7 +930,6 @@ class JavtifulProvider : MainAPI() {
 
             val text = res.text
             if (!text.contains("-->")) return false
-            // Verify Devanagari script so untranslated English files are skipped
             text.any { it in '\u0900'..'\u097F' }
         } catch (e: CancellationException) {
             throw e
@@ -526,11 +957,9 @@ class JavtifulProvider : MainAPI() {
                 .replace("/", " ")
         }
 
-        // Try structured code extraction from title first, then URL path
         for (source in listOf(title, urlPath)) {
             if (source.isBlank()) continue
 
-            // 1. FC2 / FC2PPV (Javtiful: FC2PPV-5029783, SubtitleCat: FC2-PPV-5028739)
             FC2_REGEX.find(source)?.let { match ->
                 val rawNum = match.groupValues[1]
                 val numNoZero = rawNum.trimStart('0').ifEmpty { "0" }
@@ -543,7 +972,6 @@ class JavtifulProvider : MainAPI() {
                 )
             }
 
-            // 2. Date-based uncensored codes (e.g., Caribbeancom 022823-001)
             DATE_CODE_REGEX.find(source)?.let { match ->
                 val p1 = match.groupValues[1]
                 val p2 = match.groupValues[2]
@@ -556,7 +984,6 @@ class JavtifulProvider : MainAPI() {
                 )
             }
 
-            // 3. HEYZO
             HEYZO_REGEX.find(source)?.let { match ->
                 val rawNum = match.groupValues[1]
                 val numNoZero = rawNum.trimStart('0').ifEmpty { "0" }
@@ -569,7 +996,6 @@ class JavtifulProvider : MainAPI() {
                 )
             }
 
-            // 4. Standard hyphen/underscore codes (e.g., ROE-607, DLDSS-590, C-3003, START-046)
             HYPHEN_CODE_REGEX.findAll(source).forEach { match ->
                 val prefix = match.groupValues[1].uppercase()
                 val rawNum = match.groupValues[2]
@@ -585,7 +1011,6 @@ class JavtifulProvider : MainAPI() {
                 }
             }
 
-            // 5. Compact codes without hyphen (e.g., DLDSS590, STARS517)
             COMPACT_CODE_REGEX.findAll(source).forEach { match ->
                 val prefix = match.groupValues[1].uppercase()
                 val rawNum = match.groupValues[2]
@@ -602,7 +1027,6 @@ class JavtifulProvider : MainAPI() {
             }
         }
 
-        // 6. Fallback to cleaned title tokens if no studio code was found
         val cleanedTokens = title
             .replace(Regex("""\[[^\]]*\]|\{[^}]*\}"""), " ")
             .replace(Regex("""(?i)\b(reducing\s+mosaic|ai\s+uncensored|uncensored|censored)\b"""), " ")
@@ -635,7 +1059,7 @@ class JavtifulProvider : MainAPI() {
 
         if (tokens.size == 1) return tokens.first() in rowTokens
         val hitCount = tokens.count { it in rowTokens }
-        return hitCount >= ((tokens.size * 3 + 4) / 5).coerceAtLeast(2) // ~60% match
+        return hitCount >= ((tokens.size * 3 + 4) / 5).coerceAtLeast(2)
     }
 
     private fun isSafeSubtitleCatHref(href: String): Boolean {
@@ -699,28 +1123,36 @@ class JavtifulProvider : MainAPI() {
     }
 
     private fun extractPageTitle(doc: Document): String {
-        return doc.selectFirst("h1, meta[property=\"og:title\"]")
-            ?.let { el ->
-                if (el.tagName().equals("meta", ignoreCase = true)) {
-                    el.attr("content")
-                } else {
-                    el.text()
-                }
-            }
-            ?.trim()
-            ?.ifBlank { doc.title().substringBefore("|").trim() }
-            ?: "Javtiful Video"
+        return doc.selectFirst("h1#watch-video-title, h1")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("meta[property=\"og:title\"]")?.attr("content")
+                ?.substringBeforeLast("| Javtiful")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+            ?: doc.title().substringBefore("|").trim().ifBlank { "Javtiful Video" }
     }
 
     private suspend fun emitDirectLink(
         url: String,
         label: String,
         referer: String,
+        cookieHeader: String?,
         seen: MutableSet<String>,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        isHlsOverride: Boolean? = null,
+        qualityOverride: Int? = null
     ): Boolean {
-        if (!url.startsWith("http") || !seen.add(url)) return false
-        val isHls = url.contains(".m3u8", ignoreCase = true)
+        if (!url.startsWith("http") || isPreviewUrl(url) || !seen.add(url)) return false
+        val isHls = isHlsOverride ?: url.contains(".m3u8", ignoreCase = true)
+        val linkHeaders = buildMap {
+            put("User-Agent", USER_AGENT)
+            put("Referer", referer)
+            put("Origin", mainUrl)
+            put("Accept", "*/*")
+            if (!cookieHeader.isNullOrBlank()) {
+                put("Cookie", cookieHeader)
+            }
+        }
         callback.invoke(
             newExtractorLink(
                 source = name,
@@ -729,11 +1161,8 @@ class JavtifulProvider : MainAPI() {
                 type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
                 this.referer = referer
-                this.quality = parseQuality(label)
-                this.headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to referer
-                )
+                this.quality = qualityOverride ?: parseQuality(label)
+                this.headers = linkHeaders
             }
         )
         return true
@@ -831,14 +1260,26 @@ class JavtifulProvider : MainAPI() {
 
     private fun parseDurationMinutes(raw: String?): Int? {
         if (raw.isNullOrBlank()) return null
-        val match = Regex("""(\d{1,2}):(\d{2})(?::(\d{2}))?""").find(raw)
-        if (match != null) {
-            val first = match.groupValues[1].toIntOrNull() ?: return null
-            val second = match.groupValues[2].toIntOrNull() ?: return null
-            val third = match.groupValues[3]
+
+        val isoMatch = ISO_DURATION_REGEX.matchEntire(raw.trim())
+        if (isoMatch != null) {
+            val h = isoMatch.groupValues[1].toIntOrNull() ?: 0
+            val m = isoMatch.groupValues[2].toIntOrNull() ?: 0
+            val s = isoMatch.groupValues[3].toIntOrNull() ?: 0
+            val totalSeconds = h * 3600 + m * 60 + s
+            return if (totalSeconds > 0) totalSeconds / 60 else null
+        }
+
+        val clockMatch = Regex("""(\d{1,2}):(\d{2})(?::(\d{2}))?""").find(raw)
+        if (clockMatch != null) {
+            val first = clockMatch.groupValues[1].toIntOrNull() ?: return null
+            val second = clockMatch.groupValues[2].toIntOrNull() ?: return null
+            val third = clockMatch.groupValues[3]
             return if (third.isNotEmpty()) first * 60 + second else first
         }
+
         val seconds = raw.trim().toIntOrNull()
         return if (seconds != null && seconds > 0) seconds / 60 else null
     }
 }
+
