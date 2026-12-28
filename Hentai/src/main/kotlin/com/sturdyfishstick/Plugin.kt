@@ -1,12 +1,13 @@
-package com.sturdyfishstick.
+package com.sturdyfishstick
 
+import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
-import android.content.Context
 
 @CloudstreamPlugin
-class Plugin : Plugin() {
+class HentaiFoxPlugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(HentaiFoxProvider())
     }
 }
+
