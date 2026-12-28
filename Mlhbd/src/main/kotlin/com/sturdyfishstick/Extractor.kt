@@ -285,11 +285,8 @@ class BuzzheavierExtractor : ExtractorApi() {
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val out = mutableListOf<ExtractorLink>()
-        Extractor.extractBuzzheavier(url, Extractor.buildHeaders(referer ?: url)) { out.add(it) }
-        out.forEach(callback)
-        return out.isNotEmpty()
+    ) {
+        Extractor.extractBuzzheavier(url, Extractor.buildHeaders(referer ?: url), callback)
     }
 }
 
@@ -302,11 +299,8 @@ class GoFileExtractor : ExtractorApi() {
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val out = mutableListOf<ExtractorLink>()
-        Extractor.extractGoFile(url, Extractor.buildHeaders(referer ?: url)) { out.add(it) }
-        out.forEach(callback)
-        return out.isNotEmpty()
+    ) {
+        Extractor.extractGoFile(url, Extractor.buildHeaders(referer ?: url), callback)
     }
 }
 
@@ -319,11 +313,8 @@ class VikingFileExtractor : ExtractorApi() {
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val out = mutableListOf<ExtractorLink>()
-        Extractor.extractVikingFile(url, Extractor.buildHeaders(referer ?: url)) { out.add(it) }
-        out.forEach(callback)
-        return out.isNotEmpty()
+    ) {
+        Extractor.extractVikingFile(url, Extractor.buildHeaders(referer ?: url), callback)
     }
 }
 
@@ -336,11 +327,8 @@ class PixeldrainExtractor : ExtractorApi() {
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val out = mutableListOf<ExtractorLink>()
-        Extractor.extractPixeldrain(url, Extractor.buildHeaders(referer ?: url)) { out.add(it) }
-        out.forEach(callback)
-        return out.isNotEmpty()
+    ) {
+        Extractor.extractPixeldrain(url, Extractor.buildHeaders(referer ?: url), callback)
     }
 }
 
@@ -353,11 +341,8 @@ class XCloudExtractor : ExtractorApi() {
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val out = mutableListOf<ExtractorLink>()
-        Extractor.extractXCloud(url, Extractor.buildHeaders(referer ?: url), { out.add(it) }, subtitleCallback)
-        out.forEach(callback)
-        return out.isNotEmpty()
+    ) {
+        Extractor.extractXCloud(url, Extractor.buildHeaders(referer ?: url), callback, subtitleCallback)
     }
 }
 
@@ -370,11 +355,8 @@ class DlDokanExtractor : ExtractorApi() {
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val out = mutableListOf<ExtractorLink>()
-        Extractor.extractDlDokan(url, Extractor.buildHeaders(referer ?: url), { out.add(it) }, subtitleCallback)
-        out.forEach(callback)
-        return out.isNotEmpty()
+    ) {
+        Extractor.extractDlDokan(url, Extractor.buildHeaders(referer ?: url), callback, subtitleCallback)
     }
 }
 
