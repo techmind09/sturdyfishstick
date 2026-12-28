@@ -1,6 +1,5 @@
 package com.sturdyfishstick
 
-import com.hungrysturdy.extractors.Extractor
 import com.lagradost.cloudstream3.plugins.BasePlugin
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 
