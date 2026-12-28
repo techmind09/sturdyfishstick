@@ -32,8 +32,12 @@ class HentaiFoxProvider : MainAPI() {
             """(?:file|src|source|url|video_url)\s*["']?\s*[:=]\s*["']([^"'|]+\.(?:m3u8|mp4)(?:\?[^"'|]*)?)["']""",
             RegexOption.IGNORE_CASE
         )
-        private val GENERIC_SRC_REGEX = Regex(
-            """(?:file|src|source|video_url)\s*["']?\s*[:=]\s*["']((?:https?:)?//[^"'|\s<>\\]+)["']""",
+        private val PHP_STREAM_REGEX = Regex(
+            """(?:(?:https?:)?//(?:[a-z0-9-]+\.)?nhplayer\.com)?(?:\.\./|/|\b)(?:stream|video|play|proxy|source|hls|mp4|file|cdn)\.php\?[^"'\s<>\\)`\],;]+""",
+            RegexOption.IGNORE_CASE
+        )
+        private val JS_PLAYER_KEY_REGEX = Regex(
+            """\b(?:file|video_url|stream_url|hls_url|mp4_url|hls|mp4)\s*["']?\s*[:=]\s*["']((?:https?:)?//[^"'|\s<>\\]+)["']""",
             RegexOption.IGNORE_CASE
         )
         private val NH_PLAYER_ANY_REGEX = Regex(
@@ -65,11 +69,32 @@ class HentaiFoxProvider : MainAPI() {
         )
     }
 
+    private data class MediaCandidate(
+        val url: String,
+        val label: String,
+        val qualityHint: String = "",
+        val forceM3u8: Boolean = false,
+        val priority: Int = 50
+    )
+
+    private sealed class ProbeResult {
+        data class Ok(
+            val finalUrl: String,
+            val referer: String,
+            val headers: Map<String, String>,
+            val isM3u8: Boolean
+        ) : ProbeResult()
+
+        object RejectNonMedia : ProbeResult()
+        object Failed : ProbeResult()
+    }
+
     private val requestHeaders: Map<String, String>
         get() = mapOf(
             "User-Agent" to USER_AGENT,
             "Referer" to "$mainUrl/",
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Upgrade-Insecure-Requests" to "1"
         )
 
     private fun posterHeadersFor(url: String): Map<String, String> {
@@ -223,7 +248,6 @@ class HentaiFoxProvider : MainAPI() {
     private fun extractPagePoster(doc: Document, pageUrl: String, normalizedHtml: String): String? {
         val slug = extractVideoSlug(pageUrl)
 
-        // 1) Meta / link tags
         val metaPoster = listOf(
             doc.selectFirst("meta[property=og:image]")?.attr("content"),
             doc.selectFirst("meta[name=twitter:image]")?.attr("content"),
@@ -236,7 +260,6 @@ class HentaiFoxProvider : MainAPI() {
         }
         if (metaPoster != null) return metaPoster
 
-        // 2) Exact slug cover image anywhere in HTML / img tags
         if (slug != null) {
             val matchingImg = doc.select("img").firstNotNullOfOrNull { img ->
                 img.extractImageUrl(pageUrl)?.takeIf {
@@ -246,7 +269,6 @@ class HentaiFoxProvider : MainAPI() {
             if (matchingImg != null) return matchingImg
         }
 
-        // 3) Main-area cover image (exclude related grid in div.sub_overview)
         val mainImg = doc.select(
             "div.video_cover img, img[data-src*=thumbs/covers], img[src*=thumbs/covers], img[data-src*=thumbs/], img[src*=thumbs/], div.cover img, div.poster img, .video_thumb img, img.cover, img.poster"
         )
@@ -254,7 +276,6 @@ class HentaiFoxProvider : MainAPI() {
             .firstNotNullOfOrNull { it.extractImageUrl(pageUrl) }
         if (mainImg != null) return mainImg
 
-        // 4) Inline background-image style outside related grid
         val bgPoster = doc.select("[style*=background]")
             .filterNot { it.isNavOrFooter() || it.isInSubOverview() }
             .firstNotNullOfOrNull { el ->
@@ -267,10 +288,8 @@ class HentaiFoxProvider : MainAPI() {
             }
         if (bgPoster != null) return bgPoster
 
-        // 5) Direct slug-based HentaiFox cover pattern (confirmed from homepage HTML)
         coverUrlFromSlug(pageUrl)?.let { return it }
 
-        // 6) Fallback: preview image encoded in nhplayer `i=` query param
         for (match in NH_PLAYER_PHP_REGEX.findAll(normalizedHtml)) {
             val decodedPreview = decodeBase64Safe(extractQueryParam(match.value, "i"))
             val previewUrl = decodedPreview?.let { resolveUrl(NH_REFERER, it) }
@@ -420,7 +439,7 @@ class HentaiFoxProvider : MainAPI() {
     ): Boolean {
         var found = false
 
-        // 1) Resolve direct nhplayer.com/player.php?... URLs
+        // 1) Direct nhplayer.com/player.php?... URLs
         for (match in NH_PLAYER_PHP_REGEX.findAll(normalizedHtml)) {
             val phpUrl = resolveUrl(pageUrl, match.value) ?: continue
             if (seenPages.add(phpUrl)) {
@@ -430,7 +449,7 @@ class HentaiFoxProvider : MainAPI() {
             }
         }
 
-        // 2) Collect all nhplayer.com embed candidates (any subdomain/path except static assets)
+        // 2) nhplayer.com embed pages (/v/..., /e/..., etc.)
         val nhCandidates = mutableListOf<String>()
         for (el in doc.select(
             "iframe[src], iframe[data-src], iframe[data-litespeed-src], iframe[data-lazy-src], [data-embed], [data-player], [data-iframe], [data-video], [data-url], [data-src], a[href*=nhplayer.com]"
@@ -455,8 +474,6 @@ class HentaiFoxProvider : MainAPI() {
         for (match in NH_PLAYER_ANY_REGEX.findAll(normalizedHtml)) {
             resolveUrl(pageUrl, match.value)?.takeIf { !isStaticAssetUrl(it) }?.let { nhCandidates.add(it) }
         }
-
-        // Check meta refresh on host page
         doc.select("meta[http-equiv=refresh]").forEach { meta ->
             val refreshUrl = META_REFRESH_REGEX.find(meta.attr("content"))?.groupValues?.getOrNull(1)
             val resolved = refreshUrl?.let { resolveUrl(pageUrl, it) }
@@ -464,8 +481,6 @@ class HentaiFoxProvider : MainAPI() {
                 nhCandidates.add(resolved)
             }
         }
-
-        // Check packed JS scripts for nhplayer URLs
         for (script in doc.select("script")) {
             val data = script.data()
             if (data.contains("eval(function(p,a,c,k,e", ignoreCase = true)) {
@@ -487,25 +502,26 @@ class HentaiFoxProvider : MainAPI() {
             if (ok) found = true
         }
 
-        // 3) Check Base64 / atob() strings on HentaiFox page itself
-        if (scanBase64Candidates(
-                text = normalizedHtml,
-                baseUrl = pageUrl,
-                pageReferer = pageUrl,
-                origin = mainUrl,
-                labelPrefix = name,
-                allowNhRecursion = true,
-                seenPages = seenPages,
-                seenLinks = seenLinks,
-                seenSubs = seenSubs,
-                subtitleCallback = subtitleCallback,
-                callback = callback
-            )
-        ) {
-            found = true
-        }
+        if (found) return true
 
-        // 4) Other iframes (plus single-hop scan for same-origin HentaiFox player wrappers)
+        // 3) Base64 / atob() candidates on HentaiFox page
+        val hostBase64Candidates = mutableListOf<MediaCandidate>()
+        collectBase64Candidates(
+            text = normalizedHtml,
+            baseUrl = pageUrl,
+            pageReferer = pageUrl,
+            labelPrefix = name,
+            allowNhRecursion = true,
+            outCandidates = hostBase64Candidates,
+            seenPages = seenPages,
+            seenLinks = seenLinks,
+            seenSubs = seenSubs,
+            subtitleCallback = subtitleCallback,
+            callback = callback
+        )?.let { if (it) found = true }
+        if (found) return true
+
+        // 4) Other iframes (+ 1-hop same-origin wrapper)
         val mainHost = runCatching { URI(mainUrl).host.lowercase() }.getOrNull().orEmpty()
         var sameOriginCount = 0
         for (iframe in doc.select("iframe[src], iframe[data-src], iframe[data-litespeed-src], iframe[data-lazy-src]")) {
@@ -531,7 +547,7 @@ class HentaiFoxProvider : MainAPI() {
                         allowRedirects = true
                     )
                 }.getOrNull()
-                if (wrapResp != null) {
+                if (wrapResp != null && wrapResp.code in 200..299) {
                     val wrapUrl = wrapResp.url.ifBlank { fixedIframe }
                     val wrapDoc = runCatching { wrapResp.document }.getOrElse { Jsoup.parse(wrapResp.text, wrapUrl) }
                     val wrapHtml = normalizeEscapedText(wrapResp.text)
@@ -547,35 +563,40 @@ class HentaiFoxProvider : MainAPI() {
                             callback = callback
                         )
                     ) {
-                        found = true
+                        return true
                     }
                     continue
                 }
             }
 
             if (loadExtractor(fixedIframe, pageUrl, subtitleCallback, callback)) {
-                found = true
+                return true
             }
         }
 
-        // 5) Direct media / packed scripts on the page itself
-        if (extractMediaFromPage(
-                baseUrl = pageUrl,
-                doc = doc,
-                normalizedHtml = normalizedHtml,
-                referer = pageUrl,
-                origin = mainUrl,
-                labelPrefix = name,
-                seenLinks = seenLinks,
-                seenSubs = seenSubs,
-                subtitleCallback = subtitleCallback,
-                callback = callback
-            )
-        ) {
-            found = true
-        }
+        // 5) Direct media candidates on host page itself
+        val hostCandidates = mutableListOf<MediaCandidate>()
+        collectPageMediaCandidates(
+            baseUrl = pageUrl,
+            doc = doc,
+            normalizedHtml = normalizedHtml,
+            labelPrefix = name,
+            forceM3u8 = false,
+            includePhpStreams = false,
+            outCandidates = hostCandidates,
+            seenSubs = seenSubs,
+            subtitleCallback = subtitleCallback
+        )
+        hostCandidates.addAll(hostBase64Candidates)
 
-        return found
+        return emitBestCandidates(
+            candidates = hostCandidates,
+            primaryReferer = pageUrl,
+            secondaryReferer = "$mainUrl/",
+            origin = mainUrl,
+            seenLinks = seenLinks,
+            callback = callback
+        )
     }
 
     private suspend fun resolveNHPlayerEmbed(
@@ -591,7 +612,8 @@ class HentaiFoxProvider : MainAPI() {
         val embedHeaders = mapOf(
             "User-Agent" to USER_AGENT,
             "Referer" to pageReferer,
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Upgrade-Insecure-Requests" to "1"
         )
 
         val response = runCatching {
@@ -604,13 +626,13 @@ class HentaiFoxProvider : MainAPI() {
                 return true
             }
         }
+        if (response.code !in 200..299) return false
 
         val doc = runCatching { response.document }.getOrElse { Jsoup.parse(response.text, finalUrl) }
         val normalizedHtml = normalizeEscapedText(response.text)
 
         val playerPhpUrls = mutableListOf<String>()
 
-        // Iframes & meta refresh
         for (el in doc.select("iframe[src], iframe[data-src], iframe[data-lazy-src]")) {
             val raw = el.attr("src").ifBlank { el.attr("data-src") }.ifBlank { el.attr("data-lazy-src") }
             val resolved = resolveUrl(finalUrl, raw) ?: continue
@@ -629,8 +651,6 @@ class HentaiFoxProvider : MainAPI() {
                 playerPhpUrls.add(resolved)
             }
         }
-
-        // Forms targeting player.php
         for (form in doc.select("form[action*=player.php]")) {
             val action = resolveUrl(finalUrl, form.attr("action")) ?: continue
             val params = form.select("input[name]").mapNotNull { input ->
@@ -646,8 +666,6 @@ class HentaiFoxProvider : MainAPI() {
             }
             playerPhpUrls.add(fullUrl)
         }
-
-        // Regex player.php URLs in HTML and packed JS
         for (match in NH_PLAYER_PHP_REGEX.findAll(normalizedHtml)) {
             resolveUrl(finalUrl, match.value)?.let { playerPhpUrls.add(it) }
         }
@@ -675,43 +693,42 @@ class HentaiFoxProvider : MainAPI() {
                 }
             }
         }
+        if (found) return true
 
-        // Base64 / atob() strings inside /v/... page
-        if (scanBase64Candidates(
-                text = normalizedHtml,
-                baseUrl = finalUrl,
-                pageReferer = finalUrl,
-                origin = NH_ORIGIN,
-                labelPrefix = "$name - NHPlayer",
-                allowNhRecursion = true,
-                seenPages = seenPages,
-                seenLinks = seenLinks,
-                seenSubs = seenSubs,
-                subtitleCallback = subtitleCallback,
-                callback = callback
-            )
-        ) {
-            found = true
-        }
+        val candidates = mutableListOf<MediaCandidate>()
+        collectPageMediaCandidates(
+            baseUrl = finalUrl,
+            doc = doc,
+            normalizedHtml = normalizedHtml,
+            labelPrefix = "$name - NHPlayer",
+            forceM3u8 = false,
+            includePhpStreams = true,
+            outCandidates = candidates,
+            seenSubs = seenSubs,
+            subtitleCallback = subtitleCallback
+        )
+        collectBase64Candidates(
+            text = normalizedHtml,
+            baseUrl = finalUrl,
+            pageReferer = finalUrl,
+            labelPrefix = "$name - NHPlayer",
+            allowNhRecursion = true,
+            outCandidates = candidates,
+            seenPages = seenPages,
+            seenLinks = seenLinks,
+            seenSubs = seenSubs,
+            subtitleCallback = subtitleCallback,
+            callback = callback
+        )?.let { if (it) return true }
 
-        // Direct fallback inside /v/... page itself
-        if (extractMediaFromPage(
-                baseUrl = finalUrl,
-                doc = doc,
-                normalizedHtml = normalizedHtml,
-                referer = NH_REFERER,
-                origin = NH_ORIGIN,
-                labelPrefix = "$name - NHPlayer",
-                seenLinks = seenLinks,
-                seenSubs = seenSubs,
-                subtitleCallback = subtitleCallback,
-                callback = callback
-            )
-        ) {
-            found = true
-        }
-
-        return found
+        return emitBestCandidates(
+            candidates = candidates,
+            primaryReferer = NH_REFERER,
+            secondaryReferer = finalUrl,
+            origin = NH_ORIGIN,
+            seenLinks = seenLinks,
+            callback = callback
+        )
     }
 
     private suspend fun resolveNHPlayerPhp(
@@ -726,8 +743,7 @@ class HentaiFoxProvider : MainAPI() {
         val forceM3u8 = typeParam.contains("hls") || typeParam.contains("m3u8")
 
         // 1) Decode Base64 subtitle parameter `s`
-        val subParam = extractQueryParam(playerUrl, "s")
-        val decodedSub = decodeBase64Safe(subParam)
+        val decodedSub = decodeBase64Safe(extractQueryParam(playerUrl, "s"))
         if (!decodedSub.isNullOrBlank()) {
             val subUrl = resolveUrl(NH_REFERER, decodedSub.replace(" ", "%20"))
             if (subUrl != null && !isBlockedHost(subUrl) && seenSubs.add(subUrl)) {
@@ -735,91 +751,249 @@ class HentaiFoxProvider : MainAPI() {
             }
         }
 
-        // 2) Fetch player.php HTML first (for any signed/tokenized URL emitted inside player.php)
-        var foundFromHtml = false
+        val candidates = mutableListOf<MediaCandidate>()
         val playerHeaders = mapOf(
             "User-Agent" to USER_AGENT,
             "Referer" to nhReferer.ifBlank { NH_REFERER },
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Upgrade-Insecure-Requests" to "1"
         )
+
+        // 2) Fetch player.php HTML and gather prioritized media candidates
+        var effectivePlayerUrl = playerUrl
         val response = runCatching {
             app.get(playerUrl, headers = playerHeaders, allowRedirects = true)
         }.getOrNull()
 
-        if (response != null) {
-            val respUrl = response.url.ifBlank { playerUrl }
+        if (response != null && response.code in 200..299) {
+            effectivePlayerUrl = response.url.ifBlank { playerUrl }
             val normalizedHtml = normalizeEscapedText(response.text)
-            val doc = runCatching { response.document }.getOrElse { Jsoup.parse(response.text, respUrl) }
-            foundFromHtml = extractMediaFromPage(
-                baseUrl = respUrl,
+            val doc = runCatching { response.document }.getOrElse { Jsoup.parse(response.text, effectivePlayerUrl) }
+
+            collectPageMediaCandidates(
+                baseUrl = effectivePlayerUrl,
                 doc = doc,
                 normalizedHtml = normalizedHtml,
-                referer = NH_REFERER,
-                origin = NH_ORIGIN,
                 labelPrefix = "$name - NHPlayer",
                 forceM3u8 = forceM3u8,
-                allowGenericSourceUrls = true,
+                includePhpStreams = true,
+                outCandidates = candidates,
+                seenSubs = seenSubs,
+                subtitleCallback = subtitleCallback
+            )
+            collectBase64Candidates(
+                text = normalizedHtml,
+                baseUrl = effectivePlayerUrl,
+                pageReferer = effectivePlayerUrl,
+                labelPrefix = "$name - NHPlayer",
+                allowNhRecursion = false,
+                outCandidates = candidates,
+                seenPages = mutableSetOf(),
                 seenLinks = seenLinks,
                 seenSubs = seenSubs,
                 subtitleCallback = subtitleCallback,
                 callback = callback
             )
-            if (scanBase64Candidates(
-                    text = normalizedHtml,
-                    baseUrl = respUrl,
-                    pageReferer = NH_REFERER,
-                    origin = NH_ORIGIN,
-                    labelPrefix = "$name - NHPlayer",
-                    allowNhRecursion = false,
-                    seenPages = mutableSetOf(),
-                    seenLinks = seenLinks,
-                    seenSubs = seenSubs,
-                    subtitleCallback = subtitleCallback,
-                    callback = callback
-                )
-            ) {
-                foundFromHtml = true
-            }
         }
 
-        // 3) Fallback: decode Base64 `vid` parameter (`url|timestamp|hash`)
-        var foundFromVid = false
-        if (!foundFromHtml) {
-            val vidParam = extractQueryParam(playerUrl, "vid")
-            val decodedVid = decodeBase64Safe(vidParam)
-                ?: vidParam?.takeIf { it.startsWith("http", ignoreCase = true) }
-            val rawVideoUrl = decodedVid?.substringBefore("|")?.trim()
-            val videoUrl = rawVideoUrl?.let { resolveUrl(NH_REFERER, it) }
-            if (videoUrl != null && !isBlockedHost(videoUrl) && !isStaticAssetUrl(videoUrl)) {
-                foundFromVid = emitDirectLink(
-                    linkUrl = videoUrl,
+        // 3) Lower-priority fallback: decoded `vid` parameter (`url|timestamp|hash`)
+        val vidParam = extractQueryParam(playerUrl, "vid")
+        val decodedVid = decodeBase64Safe(vidParam)
+            ?: vidParam?.takeIf { it.startsWith("http", ignoreCase = true) }
+        val rawVidUrl = decodedVid?.substringBefore("|")?.trim()
+        val vidUrl = rawVidUrl?.let { resolveUrl(NH_REFERER, it) }
+        if (vidUrl != null && !isBlockedHost(vidUrl) && !isStaticAssetUrl(vidUrl)) {
+            candidates.add(
+                MediaCandidate(
+                    url = vidUrl,
                     label = "$name - NHPlayer",
-                    referer = NH_REFERER,
-                    origin = NH_ORIGIN,
                     forceM3u8 = forceM3u8,
-                    seenLinks = seenLinks,
-                    callback = callback
+                    priority = 80
                 )
-            }
+            )
         }
 
-        return foundFromHtml || foundFromVid
+        return emitBestCandidates(
+            candidates = candidates,
+            primaryReferer = NH_REFERER,
+            secondaryReferer = effectivePlayerUrl,
+            origin = NH_ORIGIN,
+            seenLinks = seenLinks,
+            callback = callback
+        )
     }
 
-    private suspend fun scanBase64Candidates(
+    private fun collectPageMediaCandidates(
+        baseUrl: String,
+        doc: Document,
+        normalizedHtml: String,
+        labelPrefix: String,
+        forceM3u8: Boolean,
+        includePhpStreams: Boolean,
+        outCandidates: MutableList<MediaCandidate>,
+        seenSubs: MutableSet<String>,
+        subtitleCallback: (SubtitleFile) -> Unit
+    ) {
+        // Subtitles from <track> tags
+        for (track in doc.select("track[src], track[data-src]")) {
+            val rawSub = track.attr("src").ifBlank { track.attr("data-src") }
+            val subUrl = resolveUrl(baseUrl, rawSub) ?: continue
+            if (isBlockedHost(subUrl) || !seenSubs.add(subUrl)) continue
+            val trackLang = track.attr("label").ifBlank { track.attr("srclang") }
+                .ifBlank { inferSubtitleLang(subUrl) }
+            subtitleCallback.invoke(newSubtitleFile(trackLang, subUrl))
+        }
+
+        // Priority 10: <video> / <source> tags
+        for (el in doc.select("video source, video[src], video[data-src], source[src], source[data-src]")) {
+            val rawSrc = el.attr("src").ifBlank { el.attr("data-src") }
+            val srcUrl = resolveUrl(baseUrl, rawSrc) ?: continue
+            if (isBlockedHost(srcUrl) || isStaticAssetUrl(srcUrl)) continue
+            val typeAttr = el.attr("type").lowercase()
+            val qualityLabel = el.attr("label").ifBlank { el.attr("size") }.ifBlank { el.attr("res") }
+            val displayLabel = if (qualityLabel.isNotBlank()) "$labelPrefix - $qualityLabel" else labelPrefix
+            val isM3u8 = forceM3u8 || typeAttr.contains("mpegurl") || typeAttr.contains("m3u8")
+            outCandidates.add(
+                MediaCandidate(
+                    url = srcUrl,
+                    label = displayLabel,
+                    qualityHint = qualityLabel,
+                    forceM3u8 = isM3u8,
+                    priority = 10
+                )
+            )
+        }
+
+        // Priority 15: data-file / data-video / data-url attributes
+        for (el in doc.select("[data-file], [data-video], [data-url]")) {
+            for (raw in listOf(el.attr("data-file"), el.attr("data-video"), el.attr("data-url"))) {
+                if (!raw.contains(".m3u8", ignoreCase = true) && !raw.contains(".mp4", ignoreCase = true)) continue
+                val srcUrl = resolveUrl(baseUrl, raw.substringBefore("|")) ?: continue
+                if (isBlockedHost(srcUrl) || isStaticAssetUrl(srcUrl)) continue
+                val qualityLabel = el.attr("label").ifBlank { el.attr("data-quality") }
+                val displayLabel = if (qualityLabel.isNotBlank()) "$labelPrefix - $qualityLabel" else labelPrefix
+                outCandidates.add(
+                    MediaCandidate(
+                        url = srcUrl,
+                        label = displayLabel,
+                        qualityHint = qualityLabel,
+                        forceM3u8 = forceM3u8,
+                        priority = 15
+                    )
+                )
+            }
+        }
+
+        // Inline scripts & HTML
+        collectMediaCandidatesFromText(
+            baseUrl = baseUrl,
+            text = normalizedHtml,
+            labelPrefix = labelPrefix,
+            forceM3u8 = forceM3u8,
+            includePhpStreams = includePhpStreams,
+            outCandidates = outCandidates
+        )
+
+        // Packed JS scripts
+        for (script in doc.select("script")) {
+            val scriptText = script.data()
+            if (scriptText.contains("eval(function(p,a,c,k,e", ignoreCase = true)) {
+                val unpacked = runCatching { getAndUnpack(scriptText) }.getOrNull()
+                    ?.let { normalizeEscapedText(it) } ?: continue
+                collectMediaCandidatesFromText(
+                    baseUrl = baseUrl,
+                    text = unpacked,
+                    labelPrefix = labelPrefix,
+                    forceM3u8 = forceM3u8,
+                    includePhpStreams = includePhpStreams,
+                    outCandidates = outCandidates
+                )
+            }
+        }
+    }
+
+    private fun collectMediaCandidatesFromText(
+        baseUrl: String,
+        text: String,
+        labelPrefix: String,
+        forceM3u8: Boolean,
+        includePhpStreams: Boolean,
+        outCandidates: MutableList<MediaCandidate>
+    ) {
+        if (includePhpStreams) {
+            for (match in PHP_STREAM_REGEX.findAll(text)) {
+                val streamUrl = resolveUrl(baseUrl, match.value) ?: continue
+                if (isBlockedHost(streamUrl) || isStaticAssetUrl(streamUrl)) continue
+                outCandidates.add(
+                    MediaCandidate(
+                        url = streamUrl,
+                        label = labelPrefix,
+                        forceM3u8 = forceM3u8,
+                        priority = 20
+                    )
+                )
+            }
+        }
+        for (match in MEDIA_REGEX.findAll(text)) {
+            val linkUrl = resolveUrl(baseUrl, match.value) ?: continue
+            if (isBlockedHost(linkUrl) || isStaticAssetUrl(linkUrl)) continue
+            outCandidates.add(
+                MediaCandidate(
+                    url = linkUrl,
+                    label = labelPrefix,
+                    forceM3u8 = forceM3u8,
+                    priority = if (linkUrl.contains("?")) 25 else 35
+                )
+            )
+        }
+        for (match in RELATIVE_MEDIA_REGEX.findAll(text)) {
+            val captured = match.groupValues.getOrNull(1).orEmpty()
+            val linkUrl = resolveUrl(baseUrl, captured) ?: continue
+            if (isBlockedHost(linkUrl) || isStaticAssetUrl(linkUrl)) continue
+            outCandidates.add(
+                MediaCandidate(
+                    url = linkUrl,
+                    label = labelPrefix,
+                    forceM3u8 = forceM3u8,
+                    priority = if (linkUrl.contains("?")) 28 else 38
+                )
+            )
+        }
+        for (match in JS_PLAYER_KEY_REGEX.findAll(text)) {
+            val captured = match.groupValues.getOrNull(1).orEmpty()
+            val linkUrl = resolveUrl(baseUrl, captured) ?: continue
+            val lowerPath = linkUrl.substringBefore("?").substringBefore("#").lowercase()
+            if (isBlockedHost(linkUrl) || isStaticAssetUrl(linkUrl) ||
+                lowerPath.endsWith(".srt") || lowerPath.endsWith(".vtt") ||
+                linkUrl.contains("nhplayer.com/content/", ignoreCase = true)
+            ) {
+                continue
+            }
+            outCandidates.add(
+                MediaCandidate(
+                    url = linkUrl,
+                    label = labelPrefix,
+                    forceM3u8 = forceM3u8,
+                    priority = 45
+                )
+            )
+        }
+    }
+
+    private suspend fun collectBase64Candidates(
         text: String,
         baseUrl: String,
         pageReferer: String,
-        origin: String,
         labelPrefix: String,
         allowNhRecursion: Boolean,
+        outCandidates: MutableList<MediaCandidate>,
         seenPages: MutableSet<String>,
         seenLinks: MutableSet<String>,
         seenSubs: MutableSet<String>,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        var found = false
+    ): Boolean? {
+        var foundNh = false
         val encodedTokens = mutableListOf<String>()
         for (match in ATOB_REGEX.findAll(text)) {
             encodedTokens.add(match.groupValues[1])
@@ -862,182 +1036,220 @@ class HentaiFoxProvider : MainAPI() {
                     } else {
                         resolveNHPlayerEmbed(candidate, pageReferer, seenPages, seenLinks, seenSubs, subtitleCallback, callback)
                     }
-                    if (ok) found = true
+                    if (ok) foundNh = true
                 }
             } else if (pathLower.endsWith(".m3u8") || pathLower.endsWith(".mp4") ||
                 candidate.contains(".m3u8?", ignoreCase = true) || candidate.contains(".mp4?", ignoreCase = true)
             ) {
-                if (emitDirectLink(candidate, labelPrefix, pageReferer, origin, false, seenLinks, callback)) {
-                    found = true
-                }
-            }
-        }
-        return found
-    }
-
-    private suspend fun extractMediaFromPage(
-        baseUrl: String,
-        doc: Document,
-        normalizedHtml: String,
-        referer: String,
-        origin: String,
-        labelPrefix: String,
-        forceM3u8: Boolean = false,
-        allowGenericSourceUrls: Boolean = false,
-        seenLinks: MutableSet<String>,
-        seenSubs: MutableSet<String>,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        var found = false
-
-        // Subtitles from <track> tags
-        for (track in doc.select("track[src], track[data-src]")) {
-            val rawSub = track.attr("src").ifBlank { track.attr("data-src") }
-            val subUrl = resolveUrl(baseUrl, rawSub) ?: continue
-            if (isBlockedHost(subUrl) || !seenSubs.add(subUrl)) continue
-            val trackLang = track.attr("label").ifBlank { track.attr("srclang") }
-                .ifBlank { inferSubtitleLang(subUrl) }
-            subtitleCallback.invoke(newSubtitleFile(trackLang, subUrl))
-        }
-
-        // Direct <video> / <source> tags
-        for (el in doc.select("video source, video[src], video[data-src], source[src], source[data-src]")) {
-            val rawSrc = el.attr("src").ifBlank { el.attr("data-src") }
-            val srcUrl = resolveUrl(baseUrl, rawSrc) ?: continue
-            if (isBlockedHost(srcUrl) || isStaticAssetUrl(srcUrl)) continue
-            val typeAttr = el.attr("type").lowercase()
-            val qualityLabel = el.attr("label").ifBlank { el.attr("size") }.ifBlank { el.attr("res") }
-            val displayLabel = if (qualityLabel.isNotBlank()) "$labelPrefix - $qualityLabel" else labelPrefix
-            val isM3u8 = forceM3u8 || typeAttr.contains("mpegurl") || typeAttr.contains("m3u8")
-            if (emitDirectLink(srcUrl, displayLabel, referer, origin, isM3u8, seenLinks, callback, qualityLabel)) {
-                found = true
-            }
-        }
-
-        // data-file / data-video / data-url attributes with media extension
-        for (el in doc.select("[data-file], [data-video], [data-url]")) {
-            for (raw in listOf(el.attr("data-file"), el.attr("data-video"), el.attr("data-url"))) {
-                if (!raw.contains(".m3u8", ignoreCase = true) && !raw.contains(".mp4", ignoreCase = true)) continue
-                val srcUrl = resolveUrl(baseUrl, raw.substringBefore("|")) ?: continue
-                if (isBlockedHost(srcUrl) || isStaticAssetUrl(srcUrl)) continue
-                val qualityLabel = el.attr("label").ifBlank { el.attr("data-quality") }
-                val displayLabel = if (qualityLabel.isNotBlank()) "$labelPrefix - $qualityLabel" else labelPrefix
-                if (emitDirectLink(srcUrl, displayLabel, referer, origin, forceM3u8, seenLinks, callback, qualityLabel)) {
-                    found = true
-                }
-            }
-        }
-
-        // Inline HTML / JS media URLs
-        if (extractMediaFromText(
-                baseUrl, normalizedHtml, referer, origin, labelPrefix, forceM3u8, allowGenericSourceUrls, seenLinks, callback
-            )
-        ) {
-            found = true
-        }
-
-        // Packed JS scripts
-        for (script in doc.select("script")) {
-            val scriptText = script.data()
-            if (scriptText.contains("eval(function(p,a,c,k,e", ignoreCase = true)) {
-                val unpacked = runCatching { getAndUnpack(scriptText) }.getOrNull()
-                    ?.let { normalizeEscapedText(it) } ?: continue
-                if (extractMediaFromText(
-                        baseUrl, unpacked, referer, origin, labelPrefix, forceM3u8, allowGenericSourceUrls, seenLinks, callback
+                outCandidates.add(
+                    MediaCandidate(
+                        url = candidate,
+                        label = labelPrefix,
+                        priority = 60
                     )
-                ) {
-                    found = true
-                }
+                )
             }
         }
-
-        return found
+        return if (foundNh) true else null
     }
 
-    private suspend fun extractMediaFromText(
-        baseUrl: String,
-        text: String,
-        referer: String,
+    private suspend fun emitBestCandidates(
+        candidates: List<MediaCandidate>,
+        primaryReferer: String,
+        secondaryReferer: String,
         origin: String,
-        labelPrefix: String,
-        forceM3u8: Boolean,
-        allowGenericSourceUrls: Boolean,
         seenLinks: MutableSet<String>,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        var found = false
-        for (match in MEDIA_REGEX.findAll(text)) {
-            val linkUrl = resolveUrl(baseUrl, match.value) ?: continue
-            if (isBlockedHost(linkUrl) || isStaticAssetUrl(linkUrl)) continue
-            if (emitDirectLink(linkUrl, labelPrefix, referer, origin, forceM3u8, seenLinks, callback)) {
-                found = true
-            }
-        }
-        for (match in RELATIVE_MEDIA_REGEX.findAll(text)) {
-            val captured = match.groupValues.getOrNull(1).orEmpty()
-            val linkUrl = resolveUrl(baseUrl, captured) ?: continue
-            if (isBlockedHost(linkUrl) || isStaticAssetUrl(linkUrl)) continue
-            if (emitDirectLink(linkUrl, labelPrefix, referer, origin, forceM3u8, seenLinks, callback)) {
-                found = true
-            }
-        }
-        if (allowGenericSourceUrls) {
-            for (match in GENERIC_SRC_REGEX.findAll(text)) {
-                val captured = match.groupValues.getOrNull(1).orEmpty()
-                val linkUrl = resolveUrl(baseUrl, captured) ?: continue
-                val lowerPath = linkUrl.substringBefore("?").substringBefore("#").lowercase()
-                if (isBlockedHost(linkUrl) || isStaticAssetUrl(linkUrl) ||
-                    lowerPath.endsWith(".srt") || lowerPath.endsWith(".vtt") ||
-                    linkUrl.contains("nhplayer.com/content/", ignoreCase = true)
-                ) {
-                    continue
-                }
-                if (emitDirectLink(linkUrl, labelPrefix, referer, origin, forceM3u8, seenLinks, callback)) {
-                    found = true
+        val deduped = candidates
+            .mapNotNull { cand ->
+                val cleaned = cand.url.substringBefore("|").trim()
+                if (!cleaned.startsWith("http", ignoreCase = true) || isBlockedHost(cleaned) || isStaticAssetUrl(cleaned)) {
+                    null
+                } else {
+                    cand.copy(url = cleaned)
                 }
             }
+            .groupBy { it.url }
+            .values
+            .mapNotNull { group -> group.minByOrNull { it.priority } }
+            .sortedWith(
+                compareBy<MediaCandidate>(
+                    { it.priority },
+                    { if (it.url.contains("?")) 0 else 1 },
+                    { if (it.forceM3u8 || it.url.contains(".m3u8", ignoreCase = true)) 0 else 1 }
+                )
+            )
+
+        if (deduped.isEmpty()) return false
+
+        val nonRejected = mutableListOf<MediaCandidate>()
+        var emittedVerified = 0
+
+        for (cand in deduped.take(4)) {
+            if (cand.url in seenLinks) continue
+            when (val result = probeCandidate(cand, primaryReferer, secondaryReferer, origin)) {
+                is ProbeResult.Ok -> {
+                    if (seenLinks.add(result.finalUrl)) {
+                        seenLinks.add(cand.url)
+                        emitLink(
+                            url = result.finalUrl,
+                            label = cand.label,
+                            referer = result.referer,
+                            headers = result.headers,
+                            isM3u8 = result.isM3u8,
+                            qualityHint = cand.qualityHint,
+                            callback = callback
+                        )
+                        emittedVerified++
+                        if (emittedVerified >= 2) return true
+                    }
+                }
+                ProbeResult.RejectNonMedia -> {
+                    // Server confirmed this URL returns HTML/CSS/JS/image, skip it
+                }
+                ProbeResult.Failed -> {
+                    nonRejected.add(cand)
+                }
+            }
         }
-        return found
+
+        if (emittedVerified > 0) return true
+
+        // Fallback if HEAD/Range probe was blocked across all profiles
+        var emittedFallback = false
+        for (cand in nonRejected.take(2)) {
+            if (!seenLinks.add(cand.url)) continue
+            val isM3u8 = cand.forceM3u8 ||
+                cand.url.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
+                cand.url.contains(".m3u8", ignoreCase = true)
+
+            if (primaryReferer.isNotBlank()) {
+                emitLink(
+                    url = cand.url,
+                    label = "${cand.label} (Referer)",
+                    referer = primaryReferer,
+                    headers = mapOf(
+                        "User-Agent" to USER_AGENT,
+                        "Referer" to primaryReferer
+                    ),
+                    isM3u8 = isM3u8,
+                    qualityHint = cand.qualityHint,
+                    callback = callback
+                )
+            }
+            emitLink(
+                url = cand.url,
+                label = "${cand.label} (Direct)",
+                referer = "",
+                headers = mapOf("User-Agent" to USER_AGENT),
+                isM3u8 = isM3u8,
+                qualityHint = cand.qualityHint,
+                callback = callback
+            )
+            emittedFallback = true
+        }
+
+        return emittedFallback
     }
 
-    private suspend fun emitDirectLink(
-        linkUrl: String,
+    private suspend fun probeCandidate(
+        cand: MediaCandidate,
+        primaryReferer: String,
+        secondaryReferer: String,
+        origin: String
+    ): ProbeResult {
+        val profiles = mutableListOf<Pair<String, Map<String, String>>>()
+        if (primaryReferer.isNotBlank()) {
+            profiles.add(primaryReferer to mapOf("User-Agent" to USER_AGENT, "Referer" to primaryReferer))
+        }
+        if (secondaryReferer.isNotBlank() && secondaryReferer != primaryReferer) {
+            profiles.add(secondaryReferer to mapOf("User-Agent" to USER_AGENT, "Referer" to secondaryReferer))
+        }
+        profiles.add("" to mapOf("User-Agent" to USER_AGENT))
+        if (primaryReferer.isNotBlank() && origin.isNotBlank()) {
+            profiles.add(
+                primaryReferer to mapOf(
+                    "User-Agent" to USER_AGENT,
+                    "Referer" to primaryReferer,
+                    "Origin" to origin
+                )
+            )
+        }
+
+        val urlIsM3u8 = cand.forceM3u8 ||
+            cand.url.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
+            cand.url.contains(".m3u8", ignoreCase = true)
+
+        // Pass 1: Fast HEAD check
+        for ((ref, hdrs) in profiles) {
+            val resp = runCatching { app.head(cand.url, headers = hdrs, allowRedirects = true) }.getOrNull()
+                ?: continue
+            val code = resp.code
+            val finalUrl = resp.url.ifBlank { cand.url }
+            val ct = resp.headers["Content-Type"].orEmpty().lowercase()
+            runCatching { resp.okhttpResponse.close() }
+
+            if (code in 200..299) {
+                if (isBadMediaContentType(ct)) return ProbeResult.RejectNonMedia
+                val isM3u8 = urlIsM3u8 || ct.contains("mpegurl") || ct.contains("m3u8") ||
+                    finalUrl.substringBefore("?").endsWith(".m3u8", ignoreCase = true)
+                return ProbeResult.Ok(finalUrl, ref, hdrs, isM3u8)
+            }
+        }
+
+        // Pass 2: Range GET fallback (in case CDN blocks HEAD or signs GET-only)
+        for ((ref, hdrs) in profiles.take(3)) {
+            val resp = runCatching {
+                app.get(cand.url, headers = hdrs + ("Range" to "bytes=0-1"), allowRedirects = true)
+            }.getOrNull() ?: continue
+            val code = resp.code
+            val finalUrl = resp.url.ifBlank { cand.url }
+            val ct = resp.headers["Content-Type"].orEmpty().lowercase()
+            runCatching { resp.okhttpResponse.close() }
+
+            if (code == 200 || code == 206) {
+                if (isBadMediaContentType(ct)) return ProbeResult.RejectNonMedia
+                val isM3u8 = urlIsM3u8 || ct.contains("mpegurl") || ct.contains("m3u8") ||
+                    finalUrl.substringBefore("?").endsWith(".m3u8", ignoreCase = true)
+                return ProbeResult.Ok(finalUrl, ref, hdrs, isM3u8)
+            }
+        }
+
+        return ProbeResult.Failed
+    }
+
+    private suspend fun emitLink(
+        url: String,
         label: String,
         referer: String,
-        origin: String,
-        forceM3u8: Boolean,
-        seenLinks: MutableSet<String>,
-        callback: (ExtractorLink) -> Unit,
-        qualityHint: String = ""
-    ): Boolean {
-        val cleaned = linkUrl.substringBefore("|").trim()
-        if (!cleaned.startsWith("http", ignoreCase = true)) return false
-        if (!seenLinks.add(cleaned)) return false
-
-        val isM3u8 = forceM3u8 ||
-            cleaned.substringBefore("?").endsWith(".m3u8", ignoreCase = true) ||
-            cleaned.contains(".m3u8", ignoreCase = true)
-
-        val headers = mapOf(
-            "User-Agent" to USER_AGENT,
-            "Referer" to referer,
-            "Origin" to origin
-        )
-
+        headers: Map<String, String>,
+        isM3u8: Boolean,
+        qualityHint: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
         callback.invoke(
             newExtractorLink(
                 source = name,
                 name = label,
-                url = cleaned,
+                url = url,
                 type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
                 this.referer = referer
-                this.quality = parseQuality(qualityHint.ifBlank { cleaned })
+                this.quality = parseQuality(qualityHint.ifBlank { url })
                 this.headers = headers
             }
         )
-        return true
+    }
+
+    private fun isBadMediaContentType(ct: String): Boolean {
+        if (ct.isBlank()) return false
+        return ct.startsWith("text/html") ||
+            ct.startsWith("text/css") ||
+            ct.startsWith("image/") ||
+            ct.startsWith("font/") ||
+            ct.contains("javascript") ||
+            ct.startsWith("application/json")
     }
 
     private fun extractQueryParam(url: String, key: String): String? {
@@ -1073,6 +1285,11 @@ class HentaiFoxProvider : MainAPI() {
     private fun normalizeEscapedText(raw: String): String {
         return raw
             .replace("\\/", "/")
+            .replace("\\x2F", "/", ignoreCase = true)
+            .replace("\\x3A", ":", ignoreCase = true)
+            .replace("\\x3F", "?", ignoreCase = true)
+            .replace("\\x26", "&", ignoreCase = true)
+            .replace("\\x3D", "=", ignoreCase = true)
             .replace("\\u002F", "/", ignoreCase = true)
             .replace("\\u003A", ":", ignoreCase = true)
             .replace("\\u003F", "?", ignoreCase = true)
@@ -1110,7 +1327,7 @@ class HentaiFoxProvider : MainAPI() {
         if (path.contains("/content/previews/") || path.contains("/thumbs/covers/")) return true
         return listOf(
             ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ico",
-            ".css", ".js", ".woff", ".woff2", ".ttf", ".json"
+            ".css", ".js", ".woff", ".woff2", ".ttf", ".json", ".srt", ".vtt"
         ).any { path.endsWith(it) }
     }
 
@@ -1133,8 +1350,10 @@ class HentaiFoxProvider : MainAPI() {
         val lower = url.lowercase()
         return listOf(
             "recaptcha", "google.com", "gstatic.com", "googletagmanager",
+            "fonts.googleapis", "cdn.jsdelivr", "cdnjs.cloudflare", "unpkg.com",
             "disqus.com", "disquscdn.com", "hentaigold", "waust.at",
-            "cloudflareinsights", "doubleclick", "theporndude"
+            "cloudflareinsights", "doubleclick", "theporndude", "clarity.ms",
+            "histats", "exoclick", "juicyads", "trafficjunky", "popads", "bidgear"
         ).any { lower.contains(it) }
     }
 
