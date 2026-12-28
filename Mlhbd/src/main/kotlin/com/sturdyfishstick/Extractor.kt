@@ -2,6 +2,7 @@ package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -28,17 +29,23 @@ object Extractor {
     private val VIEWER_DATA_REGEX =
         Regex("""window\.viewer_data\s*=\s*(\{.*?\});""", setOf(RegexOption.DOT_MATCHES_ALL))
 
+    private val GOFILE_ID_REGEX =
+        Regex("""gofile\.io/(?:\?c=|d/)([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+
     suspend fun extractAny(
         url: String,
         referer: String? = null,
         callback: (ExtractorLink) -> Unit,
-        subtitleCallback: (SubtitleFile) -> Unit = {}
+        subtitleCallback: (SubtitleFile) -> Unit = {},
+        grantHeader: String? = null,
+        depth: Int = 0,
+        visited: MutableSet<String> = mutableSetOf()
     ) {
         val cleanUrl = url.trim()
-        if (cleanUrl.isBlank()) return
+        if (cleanUrl.isBlank() || depth > 4 || !visited.add(cleanUrl)) return
 
         val host = runCatching { URI(cleanUrl).host.orEmpty().lowercase() }.getOrDefault("")
-        val headers = buildHeaders(referer ?: cleanUrl)
+        val headers = buildHeaders(referer ?: cleanUrl, grantHeader)
 
         when {
             host.contains("pixeldrain.") -> extractPixeldrain(cleanUrl, headers, callback)
@@ -48,7 +55,13 @@ object Extractor {
             host.contains("xcloud") -> extractXCloud(cleanUrl, headers, callback, subtitleCallback)
             host.contains("filepress.") || host.contains("filebee.") ->
                 extractFilePress(cleanUrl, headers, callback, subtitleCallback)
-            host.contains("dldokan.") -> extractDlDokan(cleanUrl, headers, callback, subtitleCallback)
+            host.contains("dldokan.") || host.contains("mlhbd.") || cleanUrl.contains("dldokan_play=") ->
+                extractDlDokan(cleanUrl, headers, callback, subtitleCallback, grantHeader, depth, visited)
+            host.endsWith(".r2.dev") -> {
+                if (probeR2Stream(cleanUrl, referer ?: "https://mlhbd.xyz/", grantHeader)) {
+                    emitLink(callback, "R2 Direct", cleanUrl, referer ?: "https://mlhbd.xyz/", Qualities.P720.value, extraHeaders = grantHeader?.takeIf { it.isNotBlank() }?.let { mapOf("X-JDL-Grant" to it) }.orEmpty())
+                }
+            }
             else -> extractGenericHtml(cleanUrl, headers, callback, subtitleCallback)
         }
     }
@@ -57,26 +70,77 @@ object Extractor {
         url: String,
         headers: Map<String, String> = buildHeaders(url),
         callback: (ExtractorLink) -> Unit,
-        subtitleCallback: (SubtitleFile) -> Unit = {}
+        subtitleCallback: (SubtitleFile) -> Unit = {},
+        grantHeader: String? = null,
+        depth: Int = 0,
+        visited: MutableSet<String> = mutableSetOf()
     ) {
-        val res = runCatching { app.get(url, headers = headers) }.getOrNull() ?: return
+        val res = runCatching { app.get(url, headers = headers, timeout = 10L) }.getOrNull() ?: return
+        val contentType = res.headers["Content-Type"].orEmpty().lowercase()
         val html = res.text
-        val doc = Jsoup.parse(html, url)
 
-        doc.select("a.download-btn-action[href], a.btn[href], a#mainDownloadBtn[href]").forEach { el ->
+        if (!contentType.contains("text/html") && DIRECT_MEDIA_REGEX.containsMatchIn(res.url.ifBlank { url })) {
+            val mediaUrl = res.url.ifBlank { url }
+            emitLink(callback, "DLDokan Direct", mediaUrl, url, Qualities.P720.value, isM3u8 = mediaUrl.contains(".m3u8", true))
+            return
+        }
+
+        val doc = Jsoup.parse(html, res.url.ifBlank { url })
+        var emitted = false
+
+        doc.select("a.download-btn-action[href], a.btn[href], a#mainDownloadBtn[href], a[href]").forEach { el ->
             val href = el.attr("abs:href").ifBlank { el.attr("href") }.trim()
             if (href.isBlank() || href.startsWith("javascript:") || href.contains("t.me/")) return@forEach
 
             val label = el.text().trim().ifBlank { "DL Dokan" }
             when {
-                href.contains("r2.dev") -> emitLink(callback, "DLDokan R2 Direct", href, url, Qualities.Unknown.value)
-                href.contains("r2.cloudflarestorage.com") -> emitLink(callback, "DLDokan 1-Click", href, url, Qualities.Unknown.value)
-                href.contains("buzzheavier.") -> extractBuzzheavier(href, headers, callback)
-                href.contains("gofile.") -> extractGoFile(href, headers, callback)
-                href.contains("vikingfile.") -> extractVikingFile(href, headers, callback)
-                href.contains("pixeldrain.") -> extractPixeldrain(href, headers, callback)
-                href.contains("xcloud") -> extractXCloud(href, headers, callback, subtitleCallback)
-                else -> emitLink(callback, "DLDokan - $label", href, url, Qualities.Unknown.value)
+                href.contains("gofile.") -> {
+                    extractGoFile(href, headers, callback)
+                    emitted = true
+                }
+                href.contains("pixeldrain.") -> {
+                    extractPixeldrain(href, headers, callback)
+                    emitted = true
+                }
+                href.contains("xcloud") -> {
+                    extractXCloud(href, headers, callback, subtitleCallback)
+                    emitted = true
+                }
+                href.contains("buzzheavier.") -> {
+                    extractBuzzheavier(href, headers, callback)
+                    emitted = true
+                }
+                href.contains("vikingfile.") -> {
+                    extractVikingFile(href, headers, callback)
+                    emitted = true
+                }
+                href.contains("r2.dev") -> {
+                    if (probeR2Stream(href, "https://mlhbd.xyz/", grantHeader)) {
+                        emitLink(callback, "DLDokan R2 Direct", href, url, Qualities.P720.value)
+                        emitted = true
+                    }
+                }
+                href.contains("r2.cloudflarestorage.com") -> {
+                    emitLink(callback, "DLDokan 1-Click", href, url, Qualities.P720.value)
+                    emitted = true
+                }
+                href.contains("dldokan_play=") && depth < 3 -> {
+                    extractAny(href, url, callback, subtitleCallback, grantHeader, depth + 1, visited)
+                    emitted = true
+                }
+                DIRECT_MEDIA_REGEX.containsMatchIn(href) -> {
+                    emitLink(callback, "DLDokan - $label", href, url, Qualities.P720.value, isM3u8 = href.contains(".m3u8", true))
+                    emitted = true
+                }
+            }
+        }
+
+        doc.select("video source[src], video[src], source[src], iframe[src]").forEach { el ->
+            val src = el.attr("abs:src").ifBlank { el.attr("src") }.trim()
+            if (src.isBlank() || src.contains("video.min.js", true)) return@forEach
+            if (DIRECT_MEDIA_REGEX.containsMatchIn(src)) {
+                emitLink(callback, "DLDokan Player", src, url, Qualities.P720.value, isM3u8 = src.contains(".m3u8", true))
+                emitted = true
             }
         }
 
@@ -85,7 +149,12 @@ object Extractor {
             val readyUrl = d.optString("readyUrl").trim()
             if (readyUrl.isNotBlank()) {
                 emitLink(callback, provider, readyUrl, url, Qualities.Unknown.value)
+                emitted = true
             }
+        }
+
+        if (!emitted) {
+            extractDirectMedia(html, url, "MLHBD Mirror", callback, subtitleCallback)
         }
     }
 
@@ -123,11 +192,43 @@ object Extractor {
                 name = if (isDirect) "GoFile Direct" else "GoFile",
                 url = readyUrl,
                 referer = url,
-                quality = Qualities.Unknown.value
+                quality = Qualities.P1080.value
             )
         }
         if (readyAlt.isNotBlank() && readyAlt != readyUrl) {
-            emitLink(callback, "GoFile Page", readyAlt, url, Qualities.Unknown.value)
+            emitLink(callback, "GoFile Page", readyAlt, url, Qualities.P1080.value)
+        }
+
+        // Fallback: GoFile API guest token + content lookup if HTML had no readyUrl
+        if (readyUrl.isBlank() && readyAlt.isBlank()) {
+            val contentId = GOFILE_ID_REGEX.find(url)?.groupValues?.getOrNull(1) ?: return
+            val accountJson = runCatching { app.post("https://api.gofile.io/accounts", headers = headers).text }.getOrNull() ?: return
+            val token = runCatching { JSONObject(accountJson).optJSONObject("data")?.optString("token") }.getOrNull().orEmpty()
+            if (token.isBlank()) return
+            val contentJson = runCatching {
+                app.get(
+                    "https://api.gofile.io/contents/$contentId",
+                    headers = headers + mapOf("Authorization" to "Bearer $token")
+                ).text
+            }.getOrNull() ?: return
+            val children = runCatching { JSONObject(contentJson).optJSONObject("data")?.optJSONObject("children") }.getOrNull() ?: return
+            val keys = children.keys()
+            while (keys.hasNext()) {
+                val item = children.optJSONObject(keys.next()) ?: continue
+                if (item.optString("type") != "file") continue
+                val link = item.optString("link").trim()
+                if (link.startsWith("http")) {
+                    val label = item.optString("name").ifBlank { "GoFile" }
+                    emitLink(
+                        callback = callback,
+                        name = "GoFile - $label",
+                        url = link,
+                        referer = "https://gofile.io/",
+                        quality = Qualities.P1080.value,
+                        extraHeaders = mapOf("Cookie" to "accountToken=$token")
+                    )
+                }
+            }
         }
     }
 
@@ -151,7 +252,7 @@ object Extractor {
         headers: Map<String, String> = buildHeaders(url),
         callback: (ExtractorLink) -> Unit
     ) {
-        val html = runCatching { app.get(url, headers = headers).text }.getOrNull() ?: return
+        val html = runCatching { app.get(url, headers = headers).text }.getOrNull().orEmpty()
         val match = VIEWER_DATA_REGEX.find(html)?.groupValues?.getOrNull(1)
         val fileId = match?.let {
             runCatching {
@@ -164,8 +265,8 @@ object Extractor {
         if (fileId.isNotBlank()) {
             val uri = runCatching { URI(url) }.getOrNull() ?: return
             val origin = "${uri.scheme ?: "https"}://${uri.host}"
-            val apiUrl = "$origin/api/file/$fileId"
-            emitLink(callback, "Pixeldrain", apiUrl, url, Qualities.Unknown.value)
+            val apiUrl = "$origin/api/file/$fileId?download"
+            emitLink(callback, "Pixeldrain", apiUrl, "$origin/", Qualities.P1080.value)
         }
     }
 
@@ -193,7 +294,7 @@ object Extractor {
 
             when {
                 text.contains("Subtitle", ignoreCase = true) || href.contains("/subtitle_") -> {
-                    subtitleCallback.invoke(SubtitleFile("English", href))
+                    subtitleCallback.invoke(newSubtitleFile("English", href))
                 }
                 text.contains("Streaming", ignoreCase = true) || href.contains("/stream_") -> {
                     emitLink(callback, "xCloud Stream", href, url, quality, isM3u8 = href.contains(".m3u8", true))
@@ -233,11 +334,26 @@ object Extractor {
         subtitleCallback: (SubtitleFile) -> Unit
     ) {
         DIRECT_MEDIA_REGEX.findAll(html).map { it.value.replace("\\/", "/") }.distinct().forEach { mediaUrl ->
+            if (mediaUrl.contains(".r2.dev", true) && !probeR2Stream(mediaUrl, referer)) return@forEach
             val isHls = mediaUrl.contains(".m3u8", ignoreCase = true)
             emitLink(callback, label, mediaUrl, referer, Qualities.Unknown.value, isM3u8 = isHls)
         }
         SUBTITLE_REGEX.findAll(html).map { it.value.replace("\\/", "/") }.distinct().forEach { subUrl ->
-            subtitleCallback.invoke(SubtitleFile("Sub", subUrl))
+            subtitleCallback.invoke(newSubtitleFile("Sub", subUrl))
+        }
+    }
+
+    private suspend fun probeR2Stream(url: String, referer: String, grantHeader: String? = null): Boolean {
+        return try {
+            val extra = buildMap {
+                put("Range", "bytes=0-1")
+                grantHeader?.takeIf { it.isNotBlank() }?.let { put("X-JDL-Grant", it) }
+            }
+            val res = app.get(url, headers = buildHeaders(referer, grantHeader) + extra, timeout = 5L)
+            val contentType = res.headers["Content-Type"].orEmpty().lowercase()
+            (res.code == 200 || res.code == 206) && !contentType.contains("text/html")
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -252,7 +368,8 @@ object Extractor {
         url: String,
         referer: String,
         quality: Int,
-        isM3u8: Boolean = false
+        isM3u8: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap()
     ) {
         val clean = url.replace("\\/", "/").trim()
         if (clean.isBlank()) return
@@ -264,28 +381,24 @@ object Extractor {
         ) {
             this.referer = referer
             this.quality = quality
-            this.headers = buildHeaders(referer)
+            this.headers = buildHeaders(referer) + extraHeaders
         }
         callback.invoke(link)
     }
 
-    fun buildHeaders(referer: String): Map<String, String> = mapOf(
-        "User-Agent" to USER_AGENT,
-        "Referer" to referer,
-        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-    )
+    fun buildHeaders(referer: String, grantHeader: String? = null): Map<String, String> = buildMap {
+        put("User-Agent", USER_AGENT)
+        put("Referer", referer)
+        put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        grantHeader?.takeIf { it.isNotBlank() }?.let { put("X-JDL-Grant", it) }
+    }
 }
 
 class BuzzheavierExtractor : ExtractorApi() {
     override val name = "Buzzheavier"
     override val mainUrl = "https://buzzheavier.com"
     override val requiresReferer = false
-    override suspend fun getUrl(
-        url: String,
-        referer: String?,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ) {
+    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
         Extractor.extractBuzzheavier(url, Extractor.buildHeaders(referer ?: url), callback)
     }
 }
@@ -294,12 +407,7 @@ class GoFileExtractor : ExtractorApi() {
     override val name = "GoFile"
     override val mainUrl = "https://gofile.io"
     override val requiresReferer = false
-    override suspend fun getUrl(
-        url: String,
-        referer: String?,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ) {
+    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
         Extractor.extractGoFile(url, Extractor.buildHeaders(referer ?: url), callback)
     }
 }
@@ -308,12 +416,7 @@ class VikingFileExtractor : ExtractorApi() {
     override val name = "VikingFile"
     override val mainUrl = "https://vikingfile.com"
     override val requiresReferer = false
-    override suspend fun getUrl(
-        url: String,
-        referer: String?,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ) {
+    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
         Extractor.extractVikingFile(url, Extractor.buildHeaders(referer ?: url), callback)
     }
 }
@@ -322,12 +425,7 @@ class PixeldrainExtractor : ExtractorApi() {
     override val name = "Pixeldrain"
     override val mainUrl = "https://pixeldrain.com"
     override val requiresReferer = false
-    override suspend fun getUrl(
-        url: String,
-        referer: String?,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ) {
+    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
         Extractor.extractPixeldrain(url, Extractor.buildHeaders(referer ?: url), callback)
     }
 }
@@ -336,12 +434,7 @@ class XCloudExtractor : ExtractorApi() {
     override val name = "xCloud"
     override val mainUrl = "https://xcloud.example"
     override val requiresReferer = false
-    override suspend fun getUrl(
-        url: String,
-        referer: String?,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ) {
+    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
         Extractor.extractXCloud(url, Extractor.buildHeaders(referer ?: url), callback, subtitleCallback)
     }
 }
@@ -350,13 +443,17 @@ class DlDokanExtractor : ExtractorApi() {
     override val name = "DLDokan"
     override val mainUrl = "https://dldokan.example"
     override val requiresReferer = false
-    override suspend fun getUrl(
-        url: String,
-        referer: String?,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ) {
+    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
         Extractor.extractDlDokan(url, Extractor.buildHeaders(referer ?: url), callback, subtitleCallback)
+    }
+}
+
+class MlhbdExtractor : ExtractorApi() {
+    override val name = "MLHBD"
+    override val mainUrl = "https://mlhbd.xyz"
+    override val requiresReferer = true
+    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
+        Extractor.extractAny(url, referer, callback, subtitleCallback)
     }
 }
 
