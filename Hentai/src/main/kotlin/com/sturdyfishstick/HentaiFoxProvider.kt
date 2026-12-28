@@ -823,8 +823,7 @@ class HentaiFoxProvider : MainAPI() {
         )
     }
 
-    private fun collectPageMediaCandidates(
-        baseUrl: String,
+    private suspend fun collectPageMediaCandidates(        baseUrl: String,
         doc: Document,
         normalizedHtml: String,
         labelPrefix: String,
