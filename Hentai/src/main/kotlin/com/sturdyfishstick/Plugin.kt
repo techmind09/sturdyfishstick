@@ -9,6 +9,7 @@ class HentaiFoxPlugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(HentaiPlayProvider())
         registerMainAPI(HstreamProvider())
+        registerMainAPI(HentaimamaProvider())
     }
 }
 
