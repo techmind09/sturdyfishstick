@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class HentaiFoxPlugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(HentaiFoxProvider())
+        registerMainAPI(HstreamProvider())
     }
 }
 
