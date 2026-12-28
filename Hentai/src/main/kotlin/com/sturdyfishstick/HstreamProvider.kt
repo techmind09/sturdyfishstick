@@ -177,7 +177,7 @@ class HstreamProvider : MainAPI() {
                 "1081", "1080" -> Qualities.P1080.value
                 "720" -> Qualities.P720.value
                 "480" -> Qualities.P480.value
-                else -> getQualityFromString(sizeAttr)
+                else -> Qualities.Unknown.value
             }
 
             val label = when (sizeAttr) {
@@ -245,16 +245,16 @@ class HstreamProvider : MainAPI() {
             .joinToString(" ") { it.text().trim() }
             .lowercase()
 
-        val quality = when {
-            badgeText.contains("4k") -> getQualityFromString("4k")
-            badgeText.contains("fhd") || badgeText.contains("1080") -> getQualityFromString("1080p")
-            badgeText.contains("hd") || badgeText.contains("720") -> getQualityFromString("720p")
+        val qualityInt: Int? = when {
+            badgeText.contains("4k") -> Qualities.P2160.value
+            badgeText.contains("fhd") || badgeText.contains("1080") -> Qualities.P1080.value
+            badgeText.contains("hd") || badgeText.contains("720") -> Qualities.P720.value
             else -> null
         }
 
         return newMovieSearchResponse(title, href, TvType.NSFW) {
             this.posterUrl = posterUrl
-            this.quality = quality
+            this.quality = qualityInt
         }
     }
 }
