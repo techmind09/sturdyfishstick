@@ -2,6 +2,7 @@ package com.sturdyfishstick
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import java.net.URLEncoder
 import org.jsoup.nodes.Element
 
 class MlbdProvider : MainAPI() {
@@ -47,7 +48,8 @@ class MlbdProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val url = "$mainUrl/?s=${query.encodeUri()}"
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "$mainUrl/?s=$encoded"
         val doc = app.get(url).document
         return doc.select("article.item, div.result-item article, div.search-page article").mapNotNull {
             it.toSearchResult()
@@ -80,11 +82,6 @@ class MlbdProvider : MainAPI() {
             ?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()
 
-        val screenshots = doc.select("div#info div.wp-content img").mapNotNull {
-            val src = it.attr("data-src").ifBlank { it.attr("src") }
-            if (src.isBlank()) null else fixUrl(src)
-        }
-
         val isSeries = title.contains(Regex("""\bS\d{1,2}\b|Season|Episode|EP\d+""", RegexOption.IGNORE_CASE)) ||
             doc.selectFirst("div#seasons, ul.episodios") != null
 
@@ -109,10 +106,11 @@ class MlbdProvider : MainAPI() {
             label to fixUrl(href)
         }.distinctBy { it.second }
 
-        val payloadData = PayloadData(
+        val payload = PayloadData(
             watchUrl = watchIframeSrc,
             downloadLinks = downloadLinks
-        ).toJson()
+        )
+        val payloadData = runCatching { AppUtils.toJson(payload) }.getOrElse { payload.encode() }
 
         val recommendations = doc.select("div.srelacionados article a").mapNotNull { a ->
             val img = a.selectFirst("img")
@@ -131,7 +129,6 @@ class MlbdProvider : MainAPI() {
                 this.tags = tags
                 this.duration = duration
                 this.recommendations = recommendations
-                addTrailer(watchIframeSrc)
             }
         } else {
             newMovieLoadResponse(title, url, TvType.Movie, payloadData) {
@@ -141,7 +138,6 @@ class MlbdProvider : MainAPI() {
                 this.tags = tags
                 this.duration = duration
                 this.recommendations = recommendations
-                addTrailer(watchIframeSrc)
             }
         }
     }
@@ -155,6 +151,7 @@ class MlbdProvider : MainAPI() {
         var emitted = false
 
         val payload = runCatching { AppUtils.parseJson<PayloadData>(data) }.getOrNull()
+            ?: PayloadData.decode(data)
 
         if (payload != null) {
             payload.watchUrl?.let { watchUrl ->
@@ -179,7 +176,6 @@ class MlbdProvider : MainAPI() {
         val res = app.get(watchUrl, referer = "$mainUrl/")
         val html = res.text
 
-        // Direct HLS / MP4 streams inside the player page
         Regex("""https?://[^\s"'<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
             .findAll(html)
             .map { it.value.replace("\\/", "/") }
@@ -200,7 +196,6 @@ class MlbdProvider : MainAPI() {
                 )
             }
 
-        // Nested iframes if the player wraps another embed
         res.document.select("iframe[src], source[src], video[src]").forEach { el ->
             val src = fixUrl(el.attr("src"))
             if (src.isNotBlank() && src != watchUrl) {
@@ -217,9 +212,6 @@ class MlbdProvider : MainAPI() {
         link: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        var found = false
-
-        // Follow intermediate /links/... redirectors if possible
         val resolvedUrl = if (link.startsWith("$mainUrl/links/")) {
             val doc = runCatching { app.get(link, referer = "$mainUrl/").document }.getOrNull()
             doc?.selectFirst("a[href*='drive'], a[href*='gofile'], a[href*='pixeldrain'], a[href*='mega'], a[href*='mediafire'], a[href*='1fichier'], a[href*='streamtape'], a[href*='dood'], a[href*='filemoon'], a[href*='mixdrop'], a[href*='vidoza'], a[href*='.mp4'], a[href*='.mkv']")
@@ -239,7 +231,6 @@ class MlbdProvider : MainAPI() {
         }
 
         if (resolvedUrl.matches(Regex(""".*\.(mp4|mkv|webm|avi)(\?.*)?$""", RegexOption.IGNORE_CASE))) {
-            found = true
             callback(
                 newExtractorLink(
                     source = name,
@@ -251,30 +242,28 @@ class MlbdProvider : MainAPI() {
                     this.quality = quality
                 }
             )
-        } else {
-            val extracted = runCatching {
-                loadExtractor(resolvedUrl, link, {}, callback)
-            }.getOrDefault(false)
-
-            if (extracted) {
-                found = true
-            } else {
-                found = true
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name - $label",
-                        url = resolvedUrl,
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = mainUrl
-                        this.quality = quality
-                    }
-                )
-            }
+            return true
         }
 
-        return found
+        val extracted = runCatching {
+            loadExtractor(resolvedUrl, link, {}, callback)
+        }.getOrDefault(false)
+
+        if (!extracted) {
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = "$name - $label",
+                    url = resolvedUrl,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = mainUrl
+                    this.quality = quality
+                }
+            )
+        }
+
+        return true
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
@@ -311,5 +300,32 @@ class MlbdProvider : MainAPI() {
     private data class PayloadData(
         val watchUrl: String? = null,
         val downloadLinks: List<Pair<String, String>> = emptyList()
-    )
+    ) {
+        fun encode(): String {
+            val w = URLEncoder.encode(watchUrl.orEmpty(), "UTF-8")
+            val links = downloadLinks.joinToString(";") { (label, href) ->
+                "${URLEncoder.encode(label, "UTF-8")}|${URLEncoder.encode(href, "UTF-8")}"
+            }
+            return "MLHBD_PAYLOAD::$w::$links"
+        }
+
+        companion object {
+            fun decode(raw: String): PayloadData? {
+                if (!raw.startsWith("MLHBD_PAYLOAD::")) return null
+                val parts = raw.removePrefix("MLHBD_PAYLOAD::").split("::", limit = 2)
+                val watch = parts.getOrNull(0)?.takeIf { it.isNotBlank() }
+                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                val links = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    ?.split(";")
+                    ?.mapNotNull { entry ->
+                        val pair = entry.split("|", limit = 2)
+                        val label = pair.getOrNull(0)?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                        val href = pair.getOrNull(1)?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                        if (label != null && href != null) label to href else null
+                    }.orEmpty()
+                return PayloadData(watch, links)
+            }
+        }
+    }
 }
+
