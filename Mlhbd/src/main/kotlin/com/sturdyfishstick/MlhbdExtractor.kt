@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.utils.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.net.URI
 
 open class MlhbdExtractor : ExtractorApi() {
     override val name = "MLHBD"
@@ -41,7 +42,14 @@ open class MlhbdExtractor : ExtractorApi() {
         val doc = resp.document
         val sbsLinks = doc.select("div.filmsoo-dl-item").mapNotNull { item ->
             val q = item.selectFirst(".filmsoo-dl-quality strong")?.text()?.trim() ?: "HD"
-            val href = fixUrlNull(item.selectFirst("a.filmsoo-dl-action")?.attr("href")) ?: return@mapNotNull null
+            val rawHref = item.selectFirst("a.filmsoo-dl-action")?.attr("href")?.trim()
+            val href = if (rawHref.isNullOrBlank()) {
+                null
+            } else if (rawHref.startsWith("http")) {
+                rawHref
+            } else {
+                runCatching { URI(currentUrl).resolve(rawHref).toString() }.getOrNull()
+            } ?: return@mapNotNull null
             q to href
         }
 
@@ -96,7 +104,7 @@ open class MlhbdExtractor : ExtractorApi() {
             callback.invoke(
                 newExtractorLink(
                     source = name,
-                    name = "$name $label",
+                    name = "$name$label",
                     url = videoUrl,
                     type = if (videoUrl.contains(".m3u8", ignoreCase = true)) {
                         ExtractorLinkType.M3U8
@@ -129,7 +137,7 @@ open class MlhbdExtractor : ExtractorApi() {
             callback.invoke(
                 newExtractorLink(
                     source = name,
-                    name = "$name Gofile $label",
+                    name = "$name Gofile$label",
                     url = cachedUrl,
                     type = ExtractorLinkType.VIDEO
                 ) {
@@ -162,7 +170,7 @@ open class MlhbdExtractor : ExtractorApi() {
                 callback.invoke(
                     newExtractorLink(
                         source = name,
-                        name = "$name SimpleCloud $label",
+                        name = "$name SimpleCloud$label",
                         url = gofileUrl,
                         type = ExtractorLinkType.VIDEO
                     ) {
@@ -218,7 +226,7 @@ open class MlhbdExtractor : ExtractorApi() {
                     callback.invoke(
                         newExtractorLink(
                             source = name,
-                            name = "$name Fast $qualityLabel",
+                            name = "$name Fast$qualityLabel",
                             url = directUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
@@ -243,4 +251,3 @@ open class MlhbdExtractor : ExtractorApi() {
         return found
     }
 }
-
