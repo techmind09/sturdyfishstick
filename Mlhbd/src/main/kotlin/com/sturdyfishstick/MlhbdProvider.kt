@@ -65,12 +65,12 @@ class MlhbdProvider : MainAPI() {
         return if (isSeries) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 this.posterUrl = posterUrl
-                addQuality(quality)
+                if (!quality.isNullOrBlank()) addQuality(quality)
             }
         } else {
             newMovieSearchResponse(title, href, TvType.Movie) {
                 this.posterUrl = posterUrl
-                addQuality(quality)
+                if (!quality.isNullOrBlank()) addQuality(quality)
             }
         }
     }
