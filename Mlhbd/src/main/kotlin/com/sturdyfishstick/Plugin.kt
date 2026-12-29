@@ -7,10 +7,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class MlhbdPlugin : Plugin() {
     override fun load(context: Context) {
-        // Main provider register
         registerMainAPI(MlhbdProvider())
-
-        // Custom extractor register (loadExtractor ke through direct call hoga)
         registerExtractorAPI(MlhbdExtractor())
     }
 }
