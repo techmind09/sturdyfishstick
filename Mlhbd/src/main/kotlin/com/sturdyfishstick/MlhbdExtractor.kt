@@ -1,5 +1,6 @@
 package com.sturdyfishstick
 
+import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -22,10 +23,10 @@ open class MlhbdExtractor : ExtractorApi() {
         val html = resp.text
         val currentUrl = resp.url
 
-        // 1. Direct R2 link extraction (down4.html style: iframe src, a.button, ya const url)
+        // 1. Direct R2 link extraction (down4.html style)
         if (extractDirectR2Link(html, currentUrl, "R2 Direct", callback)) return
 
-        // 2. SimpleCloud / Gofile page (down5.html style: window.fileData & ajax_action=start_transfer)
+        // 2. SimpleCloud / Gofile page (down5.html style)
         if (html.contains("window.fileData") || html.contains("start_transfer")) {
             if (extractFromSimpleCloud(html, currentUrl, "SimpleCloud", callback)) return
         }
@@ -121,7 +122,6 @@ open class MlhbdExtractor : ExtractorApi() {
         label: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Pehle cachedUrl check karo
         val cachedUrl = Regex("""cachedUrl\s*:\s*'([^']+)'""").find(html)?.groupValues?.get(1)
             ?.takeIf { it.startsWith("http") }
 
@@ -140,7 +140,6 @@ open class MlhbdExtractor : ExtractorApi() {
             return true
         }
 
-        // Agar cached nahi hai to ajax_action=start_transfer POST bhejo
         return runCatching {
             val body = "ajax_action=start_transfer&_=${System.currentTimeMillis()}"
                 .toRequestBody("application/x-www-form-urlencoded; charset=UTF-8".toMediaType())
