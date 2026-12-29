@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -59,10 +60,24 @@ object Extractor {
                 extractDlDokan(cleanUrl, headers, callback, subtitleCallback, grantHeader, depth, visited)
             host.endsWith(".r2.dev") -> {
                 if (probeR2Stream(cleanUrl, referer ?: "https://mlhbd.xyz/", grantHeader)) {
-                    emitLink(callback, "R2 Direct", cleanUrl, referer ?: "https://mlhbd.xyz/", Qualities.P720.value, extraHeaders = grantHeader?.takeIf { it.isNotBlank() }?.let { mapOf("X-JDL-Grant" to it) }.orEmpty())
+                    emitLink(
+                        callback = callback,
+                        name = "R2 Direct",
+                        url = cleanUrl,
+                        referer = referer ?: "https://mlhbd.xyz/",
+                        quality = Qualities.P720.value,
+                        extraHeaders = grantHeader?.takeIf { it.isNotBlank() }?.let { mapOf("X-JDL-Grant" to it) }.orEmpty()
+                    )
                 }
             }
-            else -> extractGenericHtml(cleanUrl, headers, callback, subtitleCallback)
+            else -> {
+                val handled = runCatching {
+                    loadExtractor(cleanUrl, referer ?: cleanUrl, subtitleCallback, callback)
+                }.getOrDefault(false)
+                if (!handled) {
+                    extractGenericHtml(cleanUrl, headers, callback, subtitleCallback)
+                }
+            }
         }
     }
 
@@ -199,7 +214,6 @@ object Extractor {
             emitLink(callback, "GoFile Page", readyAlt, url, Qualities.P1080.value)
         }
 
-        // Fallback: GoFile API guest token + content lookup if HTML had no readyUrl
         if (readyUrl.isBlank() && readyAlt.isBlank()) {
             val contentId = GOFILE_ID_REGEX.find(url)?.groupValues?.getOrNull(1) ?: return
             val accountJson = runCatching { app.post("https://api.gofile.io/accounts", headers = headers).text }.getOrNull() ?: return
