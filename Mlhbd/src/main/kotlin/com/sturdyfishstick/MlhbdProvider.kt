@@ -133,17 +133,17 @@ class MlhbdProvider : MainAPI() {
                 val baseIframe = iframeSrc.substringBefore("&ep=")
                 dldokanEpButtons.mapIndexed { index, btn ->
                     val epNum = btn.text().filter { it.isDigit() }.toIntOrNull() ?: (index + 1)
-                    Episode(data = "$baseIframe&ep=$index").apply {
-                        name = "Episode $epNum"
-                        episode = epNum
+                    newEpisode("$baseIframe&ep=$index") {
+                        this.name = "Episode $epNum"
+                        this.episode = epNum
                     }
                 }
             } else {
                 document.select("#seasons ul.episodios li").mapNotNull { ep ->
                     val epHref = fixUrlNull(ep.selectFirst("a")?.attr("href")) ?: return@mapNotNull null
                     val epTitle = ep.selectFirst(".episodiotitle a")?.text() ?: "Episode"
-                    Episode(data = epHref).apply {
-                        name = epTitle
+                    newEpisode(epHref) {
+                        this.name = epTitle
                     }
                 }
             }
@@ -181,8 +181,8 @@ class MlhbdProvider : MainAPI() {
         var found = false
 
         for (targetUrl in urls) {
-            runCatching {
-                extractor.getUrl(targetUrl, mainUrl, subtitleCallback) { link ->
+            runCatching<Unit> {
+                extractor.getUrl(targetUrl, mainUrl, subtitleCallback) { link: ExtractorLink ->
                     found = true
                     callback.invoke(link)
                 }
@@ -191,3 +191,4 @@ class MlhbdProvider : MainAPI() {
         return found
     }
 }
+
