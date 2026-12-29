@@ -1,5 +1,6 @@
 package com.sturdyfishstick
 
+import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
@@ -18,6 +19,7 @@ class MlbdProvider : MainAPI() {
         TvType.Movie,
         TvType.TvSeries,
         TvType.AsianDrama,
+        TvType.AnimeMovie,
         TvType.NSFW
     )
 
@@ -150,6 +152,7 @@ class MlbdProvider : MainAPI() {
         }
 
         val downloadLinks = (dooplayDownloadLinks + filmsooDownloadLinks).distinctBy { it.second }
+        Log.d("MLHBD_DEBUG", "load() url=$url watch=$watchIframeSrc downloads=${downloadLinks.size}")
 
         val payloadData = PayloadData(
             watchUrl = watchIframeSrc,
@@ -225,6 +228,8 @@ class MlbdProvider : MainAPI() {
         val emittedCount = AtomicInteger(0)
         val payload = PayloadData.decode(data)
 
+        Log.d("MLHBD_DEBUG", "loadLinks watch=${payload?.watchUrl} downloads=${payload?.downloadLinks?.size}")
+
         suspend fun emitExtractorLink(link: ExtractorLink, qualityTag: String) {
             if (link.url.isNotBlank() && emittedUrls.add(link.url)) {
                 val displayName = if (qualityTag.isNotBlank() && !link.name.contains(qualityTag, true)) {
@@ -254,7 +259,7 @@ class MlbdProvider : MainAPI() {
                 extractExtractorSources(watchUrl, "$mainUrl/", subtitleCallback) { collected.add(it) }
                 collected.forEach { emitExtractorLink(it, "") }
             }
-            payload.downloadLinks.forEach { (label, link) ->
+            payload.downloadLinks.amap { (label, link) ->
                 val resolvedUrl = resolveInnerExtractorUrl(link)
                 val qualityTag = detectQualityLabel(label)
                 val collected = mutableListOf<ExtractorLink>()
@@ -267,6 +272,7 @@ class MlbdProvider : MainAPI() {
             collected.forEach { emitExtractorLink(it, "") }
         }
 
+        Log.d("MLHBD_DEBUG", "loadLinks done emitted=${emittedCount.get()}")
         return emittedCount.get() > 0
     }
 
@@ -276,13 +282,19 @@ class MlbdProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         onLink: (ExtractorLink) -> Unit
     ) {
+        Log.d("MLHBD_DEBUG", "Extracting: $targetUrl (ref=$referer)")
         runCatching {
             Extractor.extractAny(
                 url = targetUrl,
                 referer = referer,
-                callback = onLink,
+                callback = { link ->
+                    Log.d("MLHBD_DEBUG", "Found link: ${link.name} -> ${link.url}")
+                    onLink(link)
+                },
                 subtitleCallback = subtitleCallback
             )
+        }.onFailure { e ->
+            Log.e("MLHBD_DEBUG", "Extractor failed for $targetUrl: ${e.message}")
         }
     }
 
@@ -290,17 +302,24 @@ class MlbdProvider : MainAPI() {
         val isRedirector = link.contains("/links/") || link.contains("mlhbd.sbs/d/") || link.contains("dldokan_play=")
         if (!isRedirector) return link
 
-        val doc = runCatching { app.get(link, referer = "$mainUrl/").document }.getOrNull() ?: return link
-        return doc.selectFirst(
+        val doc = runCatching { app.get(link, referer = "$mainUrl/").document }
+            .onFailure { Log.e("MLHBD_DEBUG", "Redirector fetch failed: $link -> ${it.message}") }
+            .getOrNull() ?: return link
+
+        val found = doc.selectFirst(
             "a[href*='gofile'], a[href*='pixeldrain'], a[href*='xcloud'], a[href*='buzzheavier'], " +
                 "a[href*='vikingfile'], a[href*='dldokan'], a[href*='filepress'], a[href*='filebee'], " +
+                "a[href*='multicloud'], a[href*='gdxfiles'], a[href*='gdflix'], a[href*='hubcloud'], " +
+                "a[href*='shikshakdaak'], a[href*='filesdl'], " +
                 "a[href*='r2.dev'], a[href*='r2.cloudflarestorage.com']"
         )
             ?.attr("abs:href")
             ?.trim()
             ?.takeIf { it.isNotBlank() }
             ?.let { fixUrl(it) }
-            ?: link
+
+        Log.d("MLHBD_DEBUG", "Resolved redirector: $link -> ${found ?: "NOT FOUND"}")
+        return found ?: link
     }
 
     private fun detectQualityLabel(label: String): String = when {
