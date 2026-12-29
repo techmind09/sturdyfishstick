@@ -6,7 +6,6 @@ import com.lagradost.cloudstream3.utils.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.net.URI
 
 open class MlhbdExtractor : ExtractorApi() {
     override val name = "MLHBD"
@@ -40,21 +39,19 @@ open class MlhbdExtractor : ExtractorApi() {
 
         // 4. FilmSoo page (mlhbd.top/...) -> grab .filmsoo-dl-action links
         val doc = resp.document
-        val sbsLinks = doc.select("div.filmsoo-dl-item").mapNotNull { item ->
+        val sbsLinks: List<Pair<String, String>> = doc.select("div.filmsoo-dl-item").mapNotNull { item ->
             val q = item.selectFirst(".filmsoo-dl-quality strong")?.text()?.trim() ?: "HD"
             val rawHref = item.selectFirst("a.filmsoo-dl-action")?.attr("href")?.trim()
-            val href = if (rawHref.isNullOrBlank()) {
-                null
-            } else if (rawHref.startsWith("http")) {
-                rawHref
-            } else {
-                runCatching { URI(currentUrl).resolve(rawHref).toString() }.getOrNull()
-            } ?: return@mapNotNull null
-            q to href
+            val href: String? = when {
+                rawHref.isNullOrBlank() -> null
+                rawHref.startsWith("http") -> rawHref
+                else -> runCatching { java.net.URI(currentUrl).resolve(rawHref).toString() }.getOrNull()
+            }
+            if (href != null) q to href else null
         }
 
         for ((q, sbsUrl) in sbsLinks) {
-            runCatching {
+            runCatching<Unit> {
                 val sbsResp = app.get(sbsUrl, referer = currentUrl, allowRedirects = true)
                 val sbsHtml = sbsResp.text
                 when {
@@ -104,7 +101,7 @@ open class MlhbdExtractor : ExtractorApi() {
             callback.invoke(
                 newExtractorLink(
                     source = name,
-                    name = "$name$label",
+                    name = "$name $label",
                     url = videoUrl,
                     type = if (videoUrl.contains(".m3u8", ignoreCase = true)) {
                         ExtractorLinkType.M3U8
@@ -137,7 +134,7 @@ open class MlhbdExtractor : ExtractorApi() {
             callback.invoke(
                 newExtractorLink(
                     source = name,
-                    name = "$name Gofile$label",
+                    name = "$name Gofile $label",
                     url = cachedUrl,
                     type = ExtractorLinkType.VIDEO
                 ) {
@@ -170,7 +167,7 @@ open class MlhbdExtractor : ExtractorApi() {
                 callback.invoke(
                     newExtractorLink(
                         source = name,
-                        name = "$name SimpleCloud$label",
+                        name = "$name SimpleCloud $label",
                         url = gofileUrl,
                         type = ExtractorLinkType.VIDEO
                     ) {
@@ -204,7 +201,7 @@ open class MlhbdExtractor : ExtractorApi() {
 
         // 1. Fast Download API
         if (!driveId.isNullOrBlank() && !apiKey.isNullOrBlank() && !apiEndpoint.isNullOrBlank()) {
-            runCatching {
+            runCatching<Unit> {
                 val jsonBody = JSONObject().put("drive_id", driveId).toString()
                     .toRequestBody("application/json".toMediaType())
 
@@ -226,7 +223,7 @@ open class MlhbdExtractor : ExtractorApi() {
                     callback.invoke(
                         newExtractorLink(
                             source = name,
-                            name = "$name Fast$qualityLabel",
+                            name = "$name Fast $qualityLabel",
                             url = directUrl,
                             type = ExtractorLinkType.VIDEO
                         ) {
@@ -251,3 +248,4 @@ open class MlhbdExtractor : ExtractorApi() {
         return found
     }
 }
+
