@@ -1,5 +1,6 @@
 package com.sturdyfishstick
 
+import com.lagradost.api.Log
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.newSubtitleFile
@@ -12,6 +13,15 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URI
+
+fun getIndexQuality(str: String?): Int {
+    return Regex("(\\d{3,4})[pP]")
+        .find(str ?: "")
+        ?.groupValues
+        ?.getOrNull(1)
+        ?.toIntOrNull()
+        ?: Qualities.Unknown.value
+}
 
 object Extractor {
 
@@ -45,8 +55,20 @@ object Extractor {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank() || depth > 4 || !visited.add(cleanUrl)) return
 
+        if (cleanUrl.contains("t.me", true) ||
+            cleanUrl.contains("telegram", true) ||
+            cleanUrl.contains("whatsapp", true) ||
+            cleanUrl.contains("facebook", true) ||
+            cleanUrl.contains("twitter", true) ||
+            cleanUrl.contains("savelinks.me/login", true) ||
+            cleanUrl.contains("savelinks.me/register", true)
+        ) {
+            return
+        }
+
         val host = runCatching { URI(cleanUrl).host.orEmpty().lowercase() }.getOrDefault("")
         val headers = buildHeaders(referer ?: cleanUrl, grantHeader)
+        Log.d("MLHBD_DEBUG", "extractAny host=$host url=$cleanUrl depth=$depth")
 
         when {
             host.contains("pixeldrain.") -> extractPixeldrain(cleanUrl, headers, callback)
@@ -56,6 +78,16 @@ object Extractor {
             host.contains("xcloud") -> extractXCloud(cleanUrl, headers, callback, subtitleCallback)
             host.contains("filepress.") || host.contains("filebee.") ->
                 extractFilePress(cleanUrl, headers, callback, subtitleCallback)
+            host.contains("multicloud") ->
+                extractGenericMirror(cleanUrl, "MultiCloud", headers, callback, subtitleCallback)
+            host.contains("gdxfiles") ->
+                extractGenericMirror(cleanUrl, "GDxFiles", headers, callback, subtitleCallback)
+            host.contains("gdflix") ->
+                extractGenericMirror(cleanUrl, "GDFlix", headers, callback, subtitleCallback)
+            host.contains("hubcloud") || host.contains("shikshakdaak") ->
+                extractGenericMirror(cleanUrl, "HubCloud", headers, callback, subtitleCallback)
+            host.contains("filesdl") ->
+                extractGenericMirror(cleanUrl, "FilesDL", headers, callback, subtitleCallback)
             host.contains("dldokan.") || host.contains("mlhbd.") || cleanUrl.contains("dldokan_play=") ->
                 extractDlDokan(cleanUrl, headers, callback, subtitleCallback, grantHeader, depth, visited)
             host.endsWith(".r2.dev") -> {
@@ -90,7 +122,10 @@ object Extractor {
         depth: Int = 0,
         visited: MutableSet<String> = mutableSetOf()
     ) {
-        val res = runCatching { app.get(url, headers = headers, timeout = 10L) }.getOrNull() ?: return
+        val res = runCatching { app.get(url, headers = headers, timeout = 10L) }
+            .onFailure { Log.e("MLHBD_DEBUG", "DlDokan fetch error: $url -> ${it.message}") }
+            .getOrNull() ?: return
+
         val contentType = res.headers["Content-Type"].orEmpty().lowercase()
         val html = res.text
 
@@ -128,6 +163,14 @@ object Extractor {
                 href.contains("vikingfile.") -> {
                     extractVikingFile(href, headers, callback)
                     emitted = true
+                }
+                href.contains("gdflix") || href.contains("hubcloud") || href.contains("shikshakdaak") ||
+                    href.contains("filesdl") || href.contains("multicloud") || href.contains("gdxfiles") ||
+                    href.contains("filepress") || href.contains("filebee") -> {
+                    if (depth < 3) {
+                        extractAny(href, url, callback, subtitleCallback, grantHeader, depth + 1, visited)
+                        emitted = true
+                    }
                 }
                 href.contains("r2.dev") -> {
                     if (probeR2Stream(href, "https://mlhbd.xyz/", grantHeader)) {
@@ -294,12 +337,7 @@ object Extractor {
         val html = res.text
         val doc = Jsoup.parse(html, url)
 
-        val quality = when {
-            html.contains("1080p", ignoreCase = true) -> Qualities.P1080.value
-            html.contains("720p", ignoreCase = true) || html.contains("1280 x 720") -> Qualities.P720.value
-            html.contains("480p", ignoreCase = true) -> Qualities.P480.value
-            else -> Qualities.Unknown.value
-        }
+        val quality = getIndexQuality(html)
 
         doc.select("div.vd a[href]").forEach { a ->
             val href = a.attr("abs:href").ifBlank { a.attr("href") }.trim()
@@ -320,14 +358,29 @@ object Extractor {
         }
     }
 
+    private suspend fun extractGenericMirror(
+        url: String,
+        label: String,
+        headers: Map<String, String>,
+        callback: (ExtractorLink) -> Unit,
+        subtitleCallback: (SubtitleFile) -> Unit
+    ) {
+        val handled = runCatching {
+            loadExtractor(url, headers["Referer"] ?: url, subtitleCallback, callback)
+        }.getOrDefault(false)
+        if (handled) return
+
+        val html = runCatching { app.get(url, headers = headers).text }.getOrNull() ?: return
+        extractDirectMedia(html, url, label, callback, subtitleCallback)
+    }
+
     private suspend fun extractFilePress(
         url: String,
         headers: Map<String, String>,
         callback: (ExtractorLink) -> Unit,
         subtitleCallback: (SubtitleFile) -> Unit
     ) {
-        val html = runCatching { app.get(url, headers = headers).text }.getOrNull() ?: return
-        extractDirectMedia(html, url, "FilePress", callback, subtitleCallback)
+        extractGenericMirror(url, "FilePress", headers, callback, subtitleCallback)
     }
 
     private suspend fun extractGenericHtml(
@@ -350,7 +403,7 @@ object Extractor {
         DIRECT_MEDIA_REGEX.findAll(html).map { it.value.replace("\\/", "/") }.distinct().forEach { mediaUrl ->
             if (mediaUrl.contains(".r2.dev", true) && !probeR2Stream(mediaUrl, referer)) return@forEach
             val isHls = mediaUrl.contains(".m3u8", ignoreCase = true)
-            emitLink(callback, label, mediaUrl, referer, Qualities.Unknown.value, isM3u8 = isHls)
+            emitLink(callback, label, mediaUrl, referer, getIndexQuality(mediaUrl), isM3u8 = isHls)
         }
         SUBTITLE_REGEX.findAll(html).map { it.value.replace("\\/", "/") }.distinct().forEach { subUrl ->
             subtitleCallback.invoke(newSubtitleFile("Sub", subUrl))
