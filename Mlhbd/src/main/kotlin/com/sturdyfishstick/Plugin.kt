@@ -13,6 +13,6 @@ class Plugin : BasePlugin() {
         registerExtractorAPI(PixeldrainExtractor())
         registerExtractorAPI(XCloudExtractor())
         registerExtractorAPI(DlDokanExtractor())
+        registerExtractorAPI(MlhbdExtractor())
     }
 }
-
