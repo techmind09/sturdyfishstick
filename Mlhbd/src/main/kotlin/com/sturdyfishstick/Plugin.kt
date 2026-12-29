@@ -1,18 +1,17 @@
 package com.sturdyfishstick
 
-import com.lagradost.cloudstream3.plugins.BasePlugin
+import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
+import com.lagradost.cloudstream3.plugins.Plugin
 
 @CloudstreamPlugin
-class Plugin : BasePlugin() {
-    override fun load() {
-        registerMainAPI(MlbdProvider())
-        registerExtractorAPI(BuzzheavierExtractor())
-        registerExtractorAPI(GoFileExtractor())
-        registerExtractorAPI(VikingFileExtractor())
-        registerExtractorAPI(PixeldrainExtractor())
-        registerExtractorAPI(XCloudExtractor())
-        registerExtractorAPI(DlDokanExtractor())
+class MlhbdPlugin : Plugin() {
+    override fun load(context: Context) {
+        // Main provider register
+        registerMainAPI(MlhbdProvider())
+
+        // Custom extractor register (loadExtractor ke through direct call hoga)
         registerExtractorAPI(MlhbdExtractor())
     }
 }
+
