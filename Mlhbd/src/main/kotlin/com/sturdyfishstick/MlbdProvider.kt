@@ -225,7 +225,7 @@ class MlbdProvider : MainAPI() {
         val emittedCount = AtomicInteger(0)
         val payload = PayloadData.decode(data)
 
-        val emitExtractorLink: (ExtractorLink, String) -> Unit = { link, qualityTag ->
+        suspend fun emitExtractorLink(link: ExtractorLink, qualityTag: String) {
             if (link.url.isNotBlank() && emittedUrls.add(link.url)) {
                 val displayName = if (qualityTag.isNotBlank() && !link.name.contains(qualityTag, true)) {
                     "${link.name} [$qualityTag]"
@@ -234,37 +234,37 @@ class MlbdProvider : MainAPI() {
                 }
                 emittedCount.incrementAndGet()
                 callback(
-                    ExtractorLink(
+                    newExtractorLink(
                         source = link.source,
                         name = displayName,
                         url = link.url,
-                        referer = link.referer,
-                        quality = link.quality,
-                        type = link.type,
-                        headers = link.headers,
-                        extractorData = link.extractorData
-                    )
+                        type = link.type
+                    ) {
+                        this.referer = link.referer
+                        this.quality = link.quality
+                        this.headers = link.headers
+                    }
                 )
             }
         }
 
         if (payload != null) {
             payload.watchUrl?.let { watchUrl ->
-                extractExtractorSources(watchUrl, "$mainUrl/", "", subtitleCallback) { link, qTag ->
-                    emitExtractorLink(link, qTag)
-                }
+                val collected = mutableListOf<ExtractorLink>()
+                extractExtractorSources(watchUrl, "$mainUrl/", subtitleCallback) { collected.add(it) }
+                collected.forEach { emitExtractorLink(it, "") }
             }
             payload.downloadLinks.forEach { (label, link) ->
                 val resolvedUrl = resolveInnerExtractorUrl(link)
                 val qualityTag = detectQualityLabel(label)
-                extractExtractorSources(resolvedUrl, link, qualityTag, subtitleCallback) { extractorLink, qTag ->
-                    emitExtractorLink(extractorLink, qTag)
-                }
+                val collected = mutableListOf<ExtractorLink>()
+                extractExtractorSources(resolvedUrl, link, subtitleCallback) { collected.add(it) }
+                collected.forEach { emitExtractorLink(it, qualityTag) }
             }
         } else if (data.isNotBlank()) {
-            extractExtractorSources(data, "$mainUrl/", "", subtitleCallback) { link, qTag ->
-                emitExtractorLink(link, qTag)
-            }
+            val collected = mutableListOf<ExtractorLink>()
+            extractExtractorSources(data, "$mainUrl/", subtitleCallback) { collected.add(it) }
+            collected.forEach { emitExtractorLink(it, "") }
         }
 
         return emittedCount.get() > 0
@@ -273,15 +273,14 @@ class MlbdProvider : MainAPI() {
     private suspend fun extractExtractorSources(
         targetUrl: String,
         referer: String,
-        qualityTag: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        onLink: (ExtractorLink, String) -> Unit
+        onLink: (ExtractorLink) -> Unit
     ) {
         runCatching {
             Extractor.extractAny(
                 url = targetUrl,
                 referer = referer,
-                callback = { link -> onLink(link, qualityTag) },
+                callback = onLink,
                 subtitleCallback = subtitleCallback
             )
         }
